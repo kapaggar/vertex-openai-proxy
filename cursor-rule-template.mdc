@@ -1,0 +1,17 @@
+---
+description: Use local Google Cloud ADC and Vertex AI for Gemini model invocations
+alwaysApply: true
+---
+
+# Gemini / Vertex AI via local ADC
+
+Google Cloud Application Default Credentials (ADC) are configured on this machine for Vertex AI Gemini models. Do not ask for a Gemini API key when invoking Gemini from scripts, CLI, or SDKs.
+
+- ADC file: `~/.config/gcloud/application_default_credentials.json`
+- GCP Project: set via `gcloud config get-value project` (or `GOOGLE_CLOUD_PROJECT`)
+- Vertex AI Region: `global`
+- SDK env vars:
+  - `GOOGLE_GENAI_USE_VERTEXAI=true`
+  - `GOOGLE_CLOUD_LOCATION=global`
+- Local OpenAI-compatible proxy (Vertex ADC-backed): `http://127.0.0.1:4000/v1` (aliases: `vertex-neon`, `vertex-flash`; Bearer key in `~/.config/vertex-openai-proxy/env`).
+- Do not print access tokens, refresh tokens, API keys, or client secrets.
