@@ -1,0 +1,10 @@
+.git
+.gitignore
+.next
+node_modules
+.env
+.env.*
+!.env.example
+README.md
+tests
+local-mac
