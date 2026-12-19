@@ -25,6 +25,12 @@ import {
   handleListModels,
 } from "../src/lib/proxy-handler";
 import { sanitizeChatCompletionBody, sanitizeToolParameters } from "../src/lib/schema-sanitizer";
+import {
+  VERTEX_SKIP_THOUGHT_SIGNATURE,
+  backfillThoughtSignatures,
+  rememberThoughtSignature,
+  resetThoughtSignatureCacheForTest,
+} from "../src/lib/thought-signature";
 
 const TEST_PROJECT_ID = "demo-vertex-project-12345";
 
@@ -437,5 +443,191 @@ describe("proxy HTTP handlers", () => {
     const bodyText = await res.text();
     assert.ok(bodyText.includes('data: {"choices":[{"delta":{"content":"OK"}}]}'));
     assert.ok(bodyText.includes("data: [DONE]"));
+  });
+});
+
+describe("Gemini thought_signature capture and backfill", () => {
+  beforeEach(() => {
+    invalidateCachedGcpToken();
+    resetRateLimitsForTest();
+    resetThoughtSignatureCacheForTest();
+  });
+
+  it("injects Vertex skip sentinel on uncached tool calls and preserves existing signatures", () => {
+    const body = {
+      model: "google/gemini-4-neon",
+      messages: [
+        { role: "user", content: "find auth" },
+        {
+          role: "assistant",
+          tool_calls: [
+            { id: "call_existing", type: "function", function: { name: "Read", arguments: "{}" }, extra_content: { google: { thought_signature: "real_sig_existing" } } },
+          ],
+        },
+        { role: "tool", tool_call_id: "call_existing", content: "ok" },
+        {
+          role: "assistant",
+          tool_calls: [
+            { id: "call_uncached_1", type: "function", function: { name: "Grep", arguments: "{}" } },
+            { id: "call_uncached_2", type: "function", function: { name: "Glob", arguments: "{}" } },
+          ],
+        },
+        { role: "tool", tool_call_id: "call_uncached_1", content: "match" },
+        { role: "tool", tool_call_id: "call_uncached_2", content: "files" },
+      ],
+    };
+
+    const { body: next, stats } = backfillThoughtSignatures(body);
+    const msgs = next.messages as Array<{
+      role: string;
+      tool_calls?: Array<{ extra_content?: { google?: { thought_signature?: string } } }>;
+    }>;
+
+    assert.equal(
+      msgs[1].tool_calls?.[0]?.extra_content?.google?.thought_signature,
+      "real_sig_existing"
+    );
+    assert.equal(
+      msgs[3].tool_calls?.[0]?.extra_content?.google?.thought_signature,
+      VERTEX_SKIP_THOUGHT_SIGNATURE
+    );
+    assert.equal(
+      msgs[3].tool_calls?.[1]?.extra_content?.google?.thought_signature,
+      VERTEX_SKIP_THOUGHT_SIGNATURE
+    );
+    assert.equal(stats.rehydrated, 0);
+    assert.equal(stats.backfilledWithSentinel, 2);
+  });
+
+  it("rehydrates parallel tool calls using cached first signature without adding sentinel to siblings", () => {
+    rememberThoughtSignature("call_parallel_0", "real_parallel_sig_0");
+    const body = {
+      model: "google/gemini-4-neon",
+      messages: [
+        {
+          role: "assistant",
+          tool_calls: [
+            { id: "call_parallel_0", type: "function", function: { name: "Grep", arguments: "{}" } },
+            { id: "call_parallel_1", type: "function", function: { name: "Read", arguments: "{}" } },
+          ],
+        },
+      ],
+    };
+
+    const { body: next, stats } = backfillThoughtSignatures(body);
+    const msgs = next.messages as Array<{
+      tool_calls?: Array<{ extra_content?: { google?: { thought_signature?: string } } }>;
+    }>;
+    assert.equal(
+      msgs[0].tool_calls?.[0]?.extra_content?.google?.thought_signature,
+      "real_parallel_sig_0"
+    );
+    assert.equal(msgs[0].tool_calls?.[1]?.extra_content, undefined);
+    assert.equal(stats.rehydrated, 1);
+    assert.equal(stats.backfilledWithSentinel, 0);
+  });
+
+  it("captures thought_signature across streamed SSE chunks and rehydrates it on turn 2", async () => {
+    const saJson = generateTestServiceAccountJson();
+    const env = {
+      PROXY_API_KEY: "proxy-key",
+      GCP_CREDENTIALS_JSON: saJson,
+    };
+
+    let turn = 0;
+    const mockFetch: typeof fetch = async (input, init) => {
+      const url = String(input);
+      if (url === "https://oauth2.googleapis.com/token") {
+        return new Response(
+          JSON.stringify({ access_token: "ya29.sig-test-token", expires_in: 3600 }),
+          { status: 200, headers: { "Content-Type": "application/json" } }
+        );
+      }
+
+      turn += 1;
+      if (turn === 1) {
+        const stream = new ReadableStream({
+          start(controller) {
+            const enc = new TextEncoder();
+            controller.enqueue(
+              enc.encode(
+                'data: {"choices":[{"index":0,"delta":{"tool_calls":[{"index":0,"id":"call_grep_1","type":"function","function":{"name":"Grep","arguments":""}}]}}]}\n\n'
+              )
+            );
+            controller.enqueue(
+              enc.encode(
+                'data: {"choices":[{"index":0,"delta":{"tool_calls":[{"index":0,"function":{"arguments":"{\\"q\\":\\"x\\"}"},"extra_content":{"google":{"thought_signature":"real_encrypted_sig_abc"}}}]}}]}\n\n'
+              )
+            );
+            controller.enqueue(enc.encode("data: [DONE]\n\n"));
+            controller.close();
+          },
+        });
+        return new Response(stream, {
+          status: 200,
+          headers: { "Content-Type": "text/event-stream" },
+        });
+      }
+
+      // Turn 2: verify the proxy rehydrated the captured signature onto the stripped assistant tool call.
+      const sentBody = JSON.parse(String(init?.body)) as {
+        messages: Array<{
+          role: string;
+          tool_calls?: Array<{ extra_content?: { google?: { thought_signature?: string } } }>;
+        }>;
+      };
+      assert.equal(
+        sentBody.messages[1].tool_calls?.[0]?.extra_content?.google?.thought_signature,
+        "real_encrypted_sig_abc"
+      );
+
+      return new Response(
+        JSON.stringify({
+          choices: [{ index: 0, message: { role: "assistant", content: "Done." } }],
+        }),
+        { status: 200, headers: { "Content-Type": "application/json" } }
+      );
+    };
+
+    const req1 = new Request("https://proxy.example/v1/chat/completions", {
+      method: "POST",
+      headers: { Authorization: "Bearer proxy-key", "Content-Type": "application/json" },
+      body: JSON.stringify({
+        model: "vertex-neon",
+        stream: true,
+        messages: [{ role: "user", content: "search" }],
+      }),
+    });
+    const res1 = await handleChatCompletions(req1, { env, fetchImpl: mockFetch });
+    assert.equal(res1.status, 200);
+    await res1.text();
+
+    // Client replays turn 1 assistant tool_call without extra_content (standard OpenAI client behavior).
+    const req2 = new Request("https://proxy.example/v1/chat/completions", {
+      method: "POST",
+      headers: { Authorization: "Bearer proxy-key", "Content-Type": "application/json" },
+      body: JSON.stringify({
+        model: "vertex-neon",
+        stream: false,
+        messages: [
+          { role: "user", content: "search" },
+          {
+            role: "assistant",
+            tool_calls: [
+              {
+                id: "call_grep_1",
+                type: "function",
+                function: { name: "Grep", arguments: '{"q":"x"}' },
+              },
+            ],
+          },
+          { role: "tool", tool_call_id: "call_grep_1", content: "file.ts:1" },
+        ],
+      }),
+    });
+    const res2 = await handleChatCompletions(req2, { env, fetchImpl: mockFetch });
+    assert.equal(res2.status, 200);
+    assert.equal(res2.headers.get("x-proxy-thought-sig-fixes"), "1");
+    assert.equal(turn, 2);
   });
 });

@@ -10,6 +10,11 @@ import {
 } from "./config";
 import { GcpAuthError, getGcpAccessToken, invalidateCachedGcpToken } from "./gcp-token";
 import { sanitizeChatCompletionBody, totalSchemaFixes } from "./schema-sanitizer";
+import {
+  backfillThoughtSignatures,
+  captureThoughtSignaturesFromResponseJson,
+  tapSseStreamForThoughtSignatures,
+} from "./thought-signature";
 
 interface OpenAiErrorPayload {
   error: {
@@ -294,6 +299,11 @@ export async function handleChatCompletions(
     schemaFixCount = totalSchemaFixes(result.stats);
   }
 
+  const thoughtSigResult = backfillThoughtSignatures(outgoingBody);
+  outgoingBody = thoughtSigResult.body;
+  const thoughtSigFixCount =
+    thoughtSigResult.stats.rehydrated + thoughtSigResult.stats.backfilledWithSentinel;
+
   const vertexUrl = getVertexChatCompletionsUrl(config);
   const payloadJson = JSON.stringify(outgoingBody);
 
@@ -361,7 +371,8 @@ export async function handleChatCompletions(
     upstreamContentType.includes("text/event-stream") || outgoingBody.stream === true;
 
   if (upstreamRes.ok && isEventStream && upstreamRes.body) {
-    return new Response(upstreamRes.body, {
+    const tappedStream = tapSseStreamForThoughtSignatures(upstreamRes.body);
+    return new Response(tappedStream, {
       status: upstreamRes.status,
       headers: {
         "Content-Type": "text/event-stream; charset=utf-8",
@@ -370,11 +381,19 @@ export async function handleChatCompletions(
         "X-Accel-Buffering": "no",
         "X-Proxy-Resolved-Model": resolvedModelId,
         "X-Proxy-Schema-Fixes": String(schemaFixCount),
+        "X-Proxy-Thought-Sig-Fixes": String(thoughtSigFixCount),
       },
     });
   }
 
   const responseText = await upstreamRes.text();
+  if (upstreamRes.ok && upstreamContentType.includes("json")) {
+    try {
+      captureThoughtSignaturesFromResponseJson(JSON.parse(responseText));
+    } catch {
+      // Ignore JSON parse errors on passive signature capture.
+    }
+  }
   return new Response(responseText, {
     status: upstreamRes.status,
     headers: {
@@ -384,6 +403,7 @@ export async function handleChatCompletions(
       "Cache-Control": "no-store",
       "X-Proxy-Resolved-Model": resolvedModelId,
       "X-Proxy-Schema-Fixes": String(schemaFixCount),
+      "X-Proxy-Thought-Sig-Fixes": String(thoughtSigFixCount),
     },
   });
 }

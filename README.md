@@ -26,6 +26,7 @@ A durable HTTPS OpenAI-compatible proxy that bridges Chat Completions clients to
 - **Synthetic `/v1/models` endpoint**: Advertises `vertex-*` aliases first alongside canonical `google/gemini-*` IDs (Vertex's own `/endpoints/openapi/models` returns `404`).
 - **SSE streaming passthrough**: Streams `text/event-stream` responses directly without buffering and returns `X-Proxy-Resolved-Model` for visibility.
 - **Vertex tool-schema sanitizer**: Rewrites `const` to `enum`, flattens root-level `oneOf`/`anyOf` object unions (merging discriminated `enum` values), simplifies nullable unions, and strips `$schema`/`$id` before forwarding tool definitions to Vertex.
+- **Gemini `thought_signature` round-trip & backfill**: Captures `extra_content.google.thought_signature` emitted by Vertex on streaming and non-streaming tool calls and rehydrates them when OpenAI clients replay history without `extra_content`, falling back to Vertex's official `skip_thought_signature_validator` sentinel across cold starts or cross-model turns so multi-turn agent tool calls do not fail with HTTP 400.
 
 ## Endpoints
 
