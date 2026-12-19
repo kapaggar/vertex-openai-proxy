@@ -15,7 +15,7 @@ A durable HTTPS OpenAI-compatible proxy that bridges Chat Completions clients to
 | `vertex-flash` (`flash`, `flash-3.8`) | `google/gemini-3.8-flash` |
 
   Bare `gemini-*` names (for example `gemini-4-neon`) and direct `google/gemini-*` IDs are also normalized and validated against the canonical allowlist.
-- **Static Bearer auth for clients**: Clients hold a single `PROXY_API_KEY` instead of refreshing 1-hour `gcloud` ADC tokens. Verified with SHA-256 constant-time comparison; fails closed (`503`) if `PROXY_API_KEY` is unset. Rate limiting is keyed on the authenticated key rather than caller-controlled `X-Forwarded-For` headers.
+- **Static Bearer auth for clients**: Clients hold a single `PROXY_API_KEY` instead of refreshing 1-hour `gcloud` ADC tokens. Verified with SHA-256 constant-time comparison; fails closed (`503`) if `PROXY_API_KEY` is unset. The proxy does not apply its own request rate limit.
 - **Automatic GCP OAuth2 token refresh**:
   - `service_account` JSON (raw or base64 in `GCP_CREDENTIALS_JSON`) signed via pure Node.js `RS256` JWT (recommended).
   - `authorized_user` ADC JSON (raw or base64 in `GCP_CREDENTIALS_JSON`), automatically sending `x-goog-user-project`.

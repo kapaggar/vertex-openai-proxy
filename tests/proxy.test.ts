@@ -2,12 +2,7 @@ import assert from "node:assert/strict";
 import crypto from "node:crypto";
 import { beforeEach, describe, it } from "node:test";
 
-import {
-  checkRateLimit,
-  getAuthenticatedRateLimitKey,
-  resetRateLimitsForTest,
-  verifyProxyAuth,
-} from "../src/lib/auth";
+import { verifyProxyAuth } from "../src/lib/auth";
 import {
   getProxyConfig,
   getProxyHealthStatus,
@@ -117,11 +112,7 @@ describe("config, aliases, and health", () => {
   });
 });
 
-describe("proxy auth and rate limiting", () => {
-  beforeEach(() => {
-    resetRateLimitsForTest();
-  });
-
+describe("proxy auth", () => {
   it("fails closed with 503 when PROXY_API_KEY is unset", () => {
     const res = verifyProxyAuth(new Headers({ Authorization: "Bearer anything" }), {});
     assert.equal(res.ok, false);
@@ -143,22 +134,6 @@ describe("proxy auth and rate limiting", () => {
       verifyProxyAuth(new Headers({ "x-api-key": "test-proxy-key-123" }), env).ok,
       true
     );
-  });
-
-  it("keys rate limits on authenticated key rather than spoofable headers", () => {
-    const env = { PROXY_API_KEY: "stable-key" };
-    const bucketA = getAuthenticatedRateLimitKey(env);
-    const bucketB = getAuthenticatedRateLimitKey(env);
-    assert.equal(bucketA, bucketB);
-    assert.equal(bucketA.includes("stable-key"), false);
-
-    const t0 = 1_700_000_000_000;
-    assert.equal(checkRateLimit(bucketA, 2, 60_000, t0).allowed, true);
-    assert.equal(checkRateLimit(bucketA, 2, 60_000, t0 + 100).allowed, true);
-    const blocked = checkRateLimit(bucketA, 2, 60_000, t0 + 200);
-    assert.equal(blocked.allowed, false);
-    assert.ok(blocked.retryAfterSeconds >= 59);
-    assert.equal(checkRateLimit(bucketA, 2, 60_000, t0 + 61_000).allowed, true);
   });
 });
 
@@ -286,7 +261,6 @@ describe("GCP token minter", () => {
 describe("proxy HTTP handlers", () => {
   beforeEach(() => {
     invalidateCachedGcpToken();
-    resetRateLimitsForTest();
   });
 
   it("advertises vertex-* aliases first and supports alias lookup in /v1/models", async () => {
@@ -449,7 +423,6 @@ describe("proxy HTTP handlers", () => {
 describe("Gemini thought_signature capture and backfill", () => {
   beforeEach(() => {
     invalidateCachedGcpToken();
-    resetRateLimitsForTest();
     resetThoughtSignatureCacheForTest();
   });
 

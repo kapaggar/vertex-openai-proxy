@@ -1,8 +1,4 @@
-import {
-  checkRateLimit,
-  getAuthenticatedRateLimitKey,
-  verifyProxyAuth,
-} from "./auth";
+import { verifyProxyAuth } from "./auth";
 import {
   getProxyConfig,
   getVertexChatCompletionsUrl,
@@ -244,17 +240,6 @@ export async function handleChatCompletions(
   }
 
   const config = getProxyConfig(env);
-  const rateKey = getAuthenticatedRateLimitKey(env);
-  const rate = checkRateLimit(rateKey, config.rateLimitPerMinute);
-  if (!rate.allowed) {
-    return openAiError(
-      "Rate limit exceeded. Retry shortly.",
-      429,
-      "rate_limit_exceeded",
-      "rate_limit_error",
-      { "Retry-After": String(rate.retryAfterSeconds) }
-    );
-  }
 
   if (!config.vertexProjectId) {
     return openAiError(
