@@ -468,7 +468,7 @@ gcloud run deploy vertex-gemini-proxy \\
                     <li>
                       Click <span className="font-medium text-foreground">+ Add Custom Model</span> and add{" "}
                       <code className="font-mono text-xs">vertex-neon</code>,{" "}
-                      <code className="font-mono text-xs">vertex-hydrogen</code>,{" "}
+                      <code className="font-mono text-xs">vertex-helium</code>,{" "}
                       <code className="font-mono text-xs">vertex-argon</code>,{" "}
                       <code className="font-mono text-xs">vertex-carbon</code>, or{" "}
                       <code className="font-mono text-xs">vertex-flash</code>. Select the{" "}

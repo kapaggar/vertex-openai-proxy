@@ -38,7 +38,7 @@ If `gcloud config get-value project` is already set, `--project` can be omitted.
      *(Note: if your Cursor version routes API-key requests through Cursor's cloud backend, `127.0.0.1` won't be reachable — expose it over HTTPS with `cloudflared tunnel --url http://127.0.0.1:4000` and use `https://<tunnel-host>/v1`.)*
 3. Click **+ Add Custom Model** and add one or more aliases (Cursor only routes models **without** `"gemini-"` or `"claude-"` in their name through the OpenAI-Compatible key):
    - `vertex-neon` → `google/gemini-4-neon`
-   - `vertex-hydrogen` → `google/gemini-4-hydrogen`
+   - `vertex-helium` → `google/gemini-helium`
    - `vertex-argon` → `google/gemini-4-argon`
    - `vertex-carbon` → `google/gemini-4-carbon`
    - `vertex-flash` → `google/gemini-3.8-flash`

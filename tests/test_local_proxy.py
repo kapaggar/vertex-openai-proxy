@@ -179,7 +179,7 @@ class LocalProxyUnitTests(unittest.TestCase):
         )
         self.assertEqual(cfg.vertex_host, "us-central1-aiplatform.googleapis.com")
         self.assertEqual(proxy.resolve_model_id("vertex-neon", cfg), "google/gemini-4-neon")
-        self.assertEqual(proxy.resolve_model_id("vertex-hydrogen", cfg), "google/gemini-4-hydrogen")
+        self.assertEqual(proxy.resolve_model_id("vertex-helium", cfg), "google/gemini-helium")
         self.assertEqual(proxy.resolve_model_id("vertex-argon", cfg), "google/gemini-4-argon")
         self.assertEqual(proxy.resolve_model_id("vertex-carbon", cfg), "google/gemini-4-carbon")
         self.assertEqual(proxy.resolve_model_id("vertex-flash", cfg), "google/gemini-3.8-flash")

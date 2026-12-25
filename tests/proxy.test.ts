@@ -87,7 +87,7 @@ describe("config, aliases, and health", () => {
     assert.equal(resolveModelId("vertex-neon", cfg), "google/gemini-4-neon");
     assert.equal(resolveModelId("NEON", cfg), "google/gemini-4-neon");
     assert.equal(resolveModelId("neon-4", cfg), "google/gemini-4-neon");
-    assert.equal(resolveModelId("vertex-hydrogen", cfg), "google/gemini-4-hydrogen");
+    assert.equal(resolveModelId("vertex-helium", cfg), "google/gemini-helium");
     assert.equal(resolveModelId("vertex-argon", cfg), "google/gemini-4-argon");
     assert.equal(resolveModelId("vertex-carbon", cfg), "google/gemini-4-carbon");
     assert.equal(resolveModelId("vertex-flash", cfg), "google/gemini-3.8-flash");
@@ -469,7 +469,7 @@ describe("proxy HTTP handlers", () => {
     assert.equal(listData.object, "list");
     assert.deepEqual(
       listData.data.slice(0, 5).map((m) => m.id),
-      ["vertex-neon", "vertex-hydrogen", "vertex-argon", "vertex-carbon", "vertex-flash"]
+      ["vertex-neon", "vertex-helium", "vertex-argon", "vertex-carbon", "vertex-flash"]
     );
 
     const aliasRes = await handleGetModel(req, "vertex-neon", { env });

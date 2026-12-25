@@ -40,9 +40,9 @@ DEFAULT_MODELS: tuple[dict[str, Any], ...] = (
         "context_window": 1_048_576,
     },
     {
-        "id": "google/gemini-4-hydrogen",
-        "alias": "vertex-hydrogen",
-        "extra_aliases": ("hydrogen", "hydrogen-4"),
+        "id": "google/gemini-helium",
+        "alias": "vertex-helium",
+        "extra_aliases": ("helium", "helium-4", "gemini-4-helium"),
         "context_window": 1_048_576,
     },
     {

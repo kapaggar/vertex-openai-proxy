@@ -9,7 +9,7 @@ A durable HTTPS OpenAI-compatible proxy that bridges Chat Completions clients to
 | Custom Alias (and short aliases) | Canonical Vertex AI Model ID |
 | --- | --- |
 | `vertex-neon` (`neon`, `neon-4`) | `google/gemini-4-neon` |
-| `vertex-hydrogen` (`hydrogen`, `hydrogen-4`) | `google/gemini-4-hydrogen` |
+| `vertex-helium` (`helium`, `helium-4`) | `google/gemini-helium` |
 | `vertex-argon` (`argon`, `argon-4`) | `google/gemini-4-argon` |
 | `vertex-carbon` (`carbon`, `carbon-4`) | `google/gemini-4-carbon` |
 | `vertex-flash` (`flash`, `flash-3.8`) | `google/gemini-3.8-flash` |
@@ -62,7 +62,7 @@ npm run build
 4. Paste your `PROXY_API_KEY` into the **OpenAI API Key** field.
 5. Click **+ Add Custom Model** and add one or more aliases without `gemini-` in the name:
    - `vertex-neon`
-   - `vertex-hydrogen`
+   - `vertex-helium`
    - `vertex-argon`
    - `vertex-carbon`
    - `vertex-flash`
