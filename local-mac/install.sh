@@ -69,7 +69,8 @@ chmod 700 "${CONF_DIR}"
 
 cp "${SCRIPT_DIR}/vertex-openai-proxy.py" "${BIN_DIR}/vertex-openai-proxy.py"
 cp "${SCRIPT_DIR}/run-vertex-openai-proxy.sh" "${BIN_DIR}/run-vertex-openai-proxy.sh"
-chmod +x "${BIN_DIR}/vertex-openai-proxy.py" "${BIN_DIR}/run-vertex-openai-proxy.sh"
+cp "${SCRIPT_DIR}/vertex-openai-proxy" "${BIN_DIR}/vertex-openai-proxy"
+chmod +x "${BIN_DIR}/vertex-openai-proxy.py" "${BIN_DIR}/run-vertex-openai-proxy.sh" "${BIN_DIR}/vertex-openai-proxy"
 
 if [ ! -f "${ENV_FILE}" ]; then
   KEY="vx-$("${PYTHON_BIN}" -c 'import secrets; print(secrets.token_urlsafe(32))')"
@@ -123,6 +124,7 @@ EOF
 
 UID_NUM="$(id -u)"
 launchctl bootout "gui/${UID_NUM}/local.vertex-openai-proxy" 2>/dev/null || true
+sleep 1
 launchctl bootstrap "gui/${UID_NUM}" "${PLIST_PATH}"
 sleep 1
 
@@ -133,6 +135,7 @@ curl -fsS -H "Authorization: Bearer ${PROXY_API_KEY}" "http://127.0.0.1:${PROXY_
 
 echo ""
 echo "Installed and running!"
+echo "  CLI:      vertex-openai-proxy {start|stop|restart|status|run|logs|test|copy-key}"
 echo "  Base URL: http://127.0.0.1:${PROXY_PORT}/v1"
 echo "  API Key:  stored in ${ENV_FILE}"
 echo "  Copy key: grep '^PROXY_API_KEY=' '${ENV_FILE}' | cut -d= -f2- | pbcopy"

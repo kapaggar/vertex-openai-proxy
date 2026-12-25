@@ -1,0 +1,127 @@
+#!/bin/bash
+set -euo pipefail
+
+LABEL="local.vertex-openai-proxy"
+ENV_FILE="${HOME}/.config/vertex-openai-proxy/env"
+LOG_FILE="${HOME}/.config/vertex-openai-proxy/proxy.log"
+PLIST_PATH="${HOME}/Library/LaunchAgents/${LABEL}.plist"
+RUNNER="${HOME}/.local/bin/run-vertex-openai-proxy.sh"
+UID_NUM="$(id -u)"
+
+load_env() {
+  if [ -f "${ENV_FILE}" ]; then
+    set -a
+    # shellcheck source=/dev/null
+    source "${ENV_FILE}"
+    set +a
+  fi
+}
+
+cmd_run() {
+  exec "${RUNNER}"
+}
+
+cmd_start() {
+  if [ ! -f "${PLIST_PATH}" ]; then
+    echo "LaunchAgent plist not found at ${PLIST_PATH}. Run local-mac/install.sh first, or use 'vertex-openai-proxy run'." >&2
+    exit 1
+  fi
+  launchctl bootout "gui/${UID_NUM}/${LABEL}" 2>/dev/null || true
+  sleep 1
+  launchctl bootstrap "gui/${UID_NUM}" "${PLIST_PATH}"
+  sleep 1
+  cmd_status
+}
+
+cmd_stop() {
+  launchctl bootout "gui/${UID_NUM}/${LABEL}" 2>/dev/null || true
+  echo "Stopped ${LABEL}."
+}
+
+cmd_restart() {
+  cmd_start
+}
+
+cmd_status() {
+  load_env
+  local host="${PROXY_HOST:-127.0.0.1}"
+  local port="${PROXY_PORT:-4000}"
+
+  echo "=== LaunchAgent (${LABEL}) ==="
+  launchctl print "gui/${UID_NUM}/${LABEL}" 2>/dev/null | grep -E "state =|pid =|last exit" || echo "(not loaded via launchctl)"
+
+  echo "=== Listening socket (${host}:${port}) ==="
+  lsof -iTCP:"${port}" -sTCP:LISTEN 2>/dev/null || echo "(nothing listening on ${port})"
+
+  echo "=== Health ==="
+  curl -sS -m 3 "http://${host}:${port}/health" && echo "" || echo "(unreachable)"
+}
+
+cmd_logs() {
+  if [ ! -f "${LOG_FILE}" ]; then
+    echo "No log file at ${LOG_FILE}" >&2
+    exit 1
+  fi
+  if [ "${1:-}" = "-f" ]; then
+    tail -f "${LOG_FILE}"
+  else
+    tail -n "${1:-50}" "${LOG_FILE}"
+  fi
+}
+
+cmd_copy_key() {
+  if [ ! -f "${ENV_FILE}" ]; then
+    echo "Missing ${ENV_FILE}" >&2
+    exit 1
+  fi
+  grep '^PROXY_API_KEY=' "${ENV_FILE}" | cut -d= -f2- | tr -d '\n' | pbcopy
+  echo "Copied PROXY_API_KEY to clipboard."
+}
+
+cmd_test() {
+  load_env
+  local host="${PROXY_HOST:-127.0.0.1}"
+  local port="${PROXY_PORT:-4000}"
+  local base="http://${host}:${port}"
+
+  echo "1) GET ${base}/health"
+  curl -fsS "${base}/health" && echo ""
+  echo "2) GET ${base}/v1/models (auth)"
+  curl -fsS -H "Authorization: Bearer ${PROXY_API_KEY:-}" "${base}/v1/models" | head -c 400
+  echo ""
+  echo "3) POST ${base}/v1/chat/completions (vertex-neon)"
+  curl -fsS -H "Authorization: Bearer ${PROXY_API_KEY:-}" \
+    -H "Content-Type: application/json" \
+    -d '{"model":"vertex-neon","messages":[{"role":"user","content":"Reply with OK only."}],"max_tokens":256}' \
+    "${base}/v1/chat/completions"
+  echo ""
+}
+
+usage() {
+  cat <<EOF
+Usage: vertex-openai-proxy <command>
+
+Commands:
+  start       Start (or reload) the macOS LaunchAgent background server
+  stop        Stop the macOS LaunchAgent background server
+  restart     Restart the LaunchAgent server
+  status      Show LaunchAgent state, listening socket, and /health
+  run         Run the proxy server in the foreground
+  logs [-f]   Show recent proxy logs (or pass -f to follow)
+  test        Run health, /v1/models, and chat completion smoke tests
+  copy-key    Copy PROXY_API_KEY to macOS clipboard
+EOF
+}
+
+case "${1:-status}" in
+  start)    cmd_start ;;
+  stop)     cmd_stop ;;
+  restart)  cmd_restart ;;
+  status)   cmd_status ;;
+  run)      cmd_run ;;
+  logs)     shift; cmd_logs "${1:-}" ;;
+  test)     cmd_test ;;
+  copy-key) cmd_copy_key ;;
+  -h|--help|help) usage ;;
+  *) echo "Unknown command: $1" >&2; usage >&2; exit 1 ;;
+esac

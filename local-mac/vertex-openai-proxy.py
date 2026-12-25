@@ -1221,6 +1221,11 @@ def make_handler_class(
     return ProxyHandler
 
 
+class ReusableThreadingHTTPServer(ThreadingHTTPServer):
+    allow_reuse_address = True
+    daemon_threads = True
+
+
 def main() -> None:
     config = build_config()
     token_cache = TokenCache(config)
@@ -1228,7 +1233,7 @@ def main() -> None:
         config.vertex_host, timeout=config.upstream_timeout_seconds
     )
     handler_cls = make_handler_class(config, token_cache, conn_pool)
-    server = ThreadingHTTPServer((config.host, config.port), handler_cls)
+    server = ReusableThreadingHTTPServer((config.host, config.port), handler_cls)
     sys.stderr.write(
         f"[vertex-proxy] listening on http://{config.host}:{config.port} -> {config.vertex_endpoint}\n"
     )
