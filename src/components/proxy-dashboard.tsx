@@ -35,21 +35,29 @@ import { sanitizeToolParameters, totalSchemaFixes } from "@/lib/schema-sanitizer
 const SAMPLE_TOOL_SCHEMA = JSON.stringify(
   {
     $schema: "https://json-schema.org/draft/2020-12/schema",
+    $defs: {
+      FilePath: {
+        type: "string",
+        description: "Workspace-relative file path",
+      },
+    },
     oneOf: [
       {
         type: "object",
+        additionalProperties: false,
         properties: {
           action: { const: "read_file" },
-          path: { type: "string", description: "Workspace-relative file path" },
+          path: { $ref: "#/$defs/FilePath" },
           encoding: { anyOf: [{ type: "string" }, { type: "null" }] },
         },
         required: ["action", "path"],
       },
       {
         type: "object",
+        additionalProperties: false,
         properties: {
           action: { const: "list_dir" },
-          path: { type: "string", description: "Directory to inspect" },
+          path: { $ref: "#/$defs/FilePath" },
           recursive: { type: ["boolean", "null"] },
         },
         required: ["action", "path"],
@@ -108,6 +116,7 @@ export function ProxyDashboard() {
   const [testApiKey, setTestApiKey] = useState("");
   const [selectedModel, setSelectedModel] = useState(DEFAULT_GEMINI_MODELS[0].alias);
   const [testPrompt, setTestPrompt] = useState("Reply with exactly: VERTEX_PROXY_OK");
+  const [testStream, setTestStream] = useState(false);
   const [testRunning, setTestRunning] = useState(false);
   const [testOutput, setTestOutput] = useState<{
     endpoint: string;
@@ -120,50 +129,60 @@ export function ProxyDashboard() {
 
   const [schemaInput, setSchemaInput] = useState(SAMPLE_TOOL_SCHEMA);
 
+  const fetchHealth = useCallback(async (signal?: AbortSignal): Promise<ProxyHealthStatus> => {
+    const res = await fetch("/api/health", { cache: "no-store", signal });
+    if (!res.ok) {
+      throw new Error(`Health endpoint returned HTTP ${res.status}`);
+    }
+    return (await res.json()) as ProxyHealthStatus;
+  }, []);
+
   const loadHealth = useCallback(async () => {
     setHealthLoading(true);
     setHealthError(null);
     try {
-      const res = await fetch("/api/health", { cache: "no-store" });
-      if (!res.ok) {
-        throw new Error(`Health endpoint returned HTTP ${res.status}`);
-      }
-      const data = (await res.json()) as ProxyHealthStatus;
+      const data = await fetchHealth();
       setHealth(data);
     } catch (err) {
       setHealthError(err instanceof Error ? err.message : "Failed to load proxy health.");
     } finally {
       setHealthLoading(false);
     }
-  }, []);
+  }, [fetchHealth]);
 
   useEffect(() => {
-    let active = true;
-    fetch("/api/health", { cache: "no-store" })
-      .then(async (res) => {
-        if (!res.ok) throw new Error(`Health endpoint returned HTTP ${res.status}`);
-        return (await res.json()) as ProxyHealthStatus;
-      })
+    const controller = new AbortController();
+    fetchHealth(controller.signal)
       .then((data) => {
-        if (active) setHealth(data);
+        setHealth(data);
+        setHealthError(null);
       })
       .catch((err) => {
-        if (active) {
-          setHealthError(err instanceof Error ? err.message : "Failed to load proxy health.");
-        }
+        if (err instanceof Error && err.name === "AbortError") return;
+        setHealthError(err instanceof Error ? err.message : "Failed to load proxy health.");
       })
       .finally(() => {
-        if (active) setHealthLoading(false);
+        if (!controller.signal.aborted) {
+          setHealthLoading(false);
+        }
       });
-    return () => {
-      active = false;
-    };
-  }, []);
+    return () => controller.abort();
+  }, [fetchHealth]);
 
   const baseUrl = origin ? `${origin}/v1` : "https://<your-proxy-host>/v1";
   const allAliasesText = useMemo(
     () => DEFAULT_GEMINI_MODELS.map((m) => m.alias).join("\n"),
     []
+  );
+
+  const grokConfigToml = useMemo(
+    () =>
+      `[models]\ndefault = "${selectedModel}"\n\n` +
+      DEFAULT_GEMINI_MODELS.map(
+        (m) =>
+          `[model.${m.alias}]\nmodel = "${m.alias}"\nbase_url = "${baseUrl}"\nname = "${m.label} (Vertex)"\nenv_key = "VERTEX_PROXY_API_KEY"\napi_backend = "chat_completions"`
+      ).join("\n\n"),
+    [baseUrl, selectedModel]
   );
 
   const curlModelsCmd = `curl -sS "${baseUrl}/models" \\
@@ -255,7 +274,7 @@ gcloud run deploy vertex-gemini-proxy \\
           kind === "chat"
             ? JSON.stringify({
                 model: selectedModel,
-                stream: false,
+                stream: testStream,
                 max_tokens: 64,
                 messages: [{ role: "user", content: testPrompt }],
               })
@@ -405,15 +424,15 @@ gcloud run deploy vertex-gemini-proxy \\
         <div className="grid gap-6 lg:grid-cols-5">
           <Card className="lg:col-span-3">
             <CardHeader>
-              <CardTitle className="text-base">Editor Setup (Settings -&gt; Models)</CardTitle>
+              <CardTitle className="text-base">Client Setup (Cursor &amp; Grok Build)</CardTitle>
               <CardDescription>
-                Use the <code className="font-mono text-xs">vertex-*</code> aliases below so requests route through your OpenAI-Compatible Base URL instead of built-in Gemini handlers.
+                Use the <code className="font-mono text-xs">vertex-*</code> aliases below so Cursor and Grok Build route requests through this proxy.
               </CardDescription>
             </CardHeader>
             <CardContent className="space-y-4">
               <div className="space-y-1.5">
                 <Label htmlFor="proxy-base-url" className="text-xs text-muted-foreground">
-                  Override OpenAI Base URL (no /chat/completions suffix)
+                  OpenAI-Compatible Base URL (no /chat/completions suffix)
                 </Label>
                 <div className="flex items-center gap-2">
                   <Input
@@ -426,30 +445,53 @@ gcloud run deploy vertex-gemini-proxy \\
                 </div>
               </div>
 
-              <ol className="list-decimal space-y-2 pl-5 text-sm text-muted-foreground">
-                <li>
-                  Ensure the proxy endpoint is reachable over HTTPS without a browser sign-in redirect (all <code className="font-mono text-xs">/v1/*</code> routes stay locked behind <code className="font-mono text-xs">PROXY_API_KEY</code>).
-                </li>
-                <li>
-                  In Settings -&gt; Models, enable{" "}
-                  <span className="font-medium text-foreground">OpenAI API Key</span> and{" "}
-                  <span className="font-medium text-foreground">Override OpenAI Base URL</span>.
-                </li>
-                <li>
-                  Paste the Base URL above and enter your static{" "}
-                  <code className="font-mono text-xs">PROXY_API_KEY</code> in the OpenAI API Key field.
-                </li>
-                <li>
-                  Click <span className="font-medium text-foreground">+ Add Custom Model</span> and add{" "}
-                  <code className="font-mono text-xs">vertex-neon</code>,{" "}
-                  <code className="font-mono text-xs">vertex-hydrogen</code>,{" "}
-                  <code className="font-mono text-xs">vertex-argon</code>,{" "}
-                  <code className="font-mono text-xs">vertex-carbon</code>, or{" "}
-                  <code className="font-mono text-xs">vertex-flash</code>. Select the{" "}
-                  <code className="font-mono text-xs">vertex-*</code> entry in Chat rather than a built-in{" "}
-                  <code className="font-mono text-xs">gemini-*</code> entry.
-                </li>
-              </ol>
+              <Tabs defaultValue="cursor" className="space-y-3">
+                <TabsList className="w-fit">
+                  <TabsTrigger value="cursor">Cursor</TabsTrigger>
+                  <TabsTrigger value="grok">Grok Build</TabsTrigger>
+                </TabsList>
+
+                <TabsContent value="cursor">
+                  <ol className="list-decimal space-y-2 pl-5 text-sm text-muted-foreground">
+                    <li>
+                      Ensure the proxy endpoint is reachable over HTTPS without a browser sign-in redirect (all <code className="font-mono text-xs">/v1/*</code> routes stay locked behind <code className="font-mono text-xs">PROXY_API_KEY</code>).
+                    </li>
+                    <li>
+                      In Settings -&gt; Models, enable{" "}
+                      <span className="font-medium text-foreground">OpenAI API Key</span> and{" "}
+                      <span className="font-medium text-foreground">Override OpenAI Base URL</span>.
+                    </li>
+                    <li>
+                      Paste the Base URL above and enter your static{" "}
+                      <code className="font-mono text-xs">PROXY_API_KEY</code> in the OpenAI API Key field.
+                    </li>
+                    <li>
+                      Click <span className="font-medium text-foreground">+ Add Custom Model</span> and add{" "}
+                      <code className="font-mono text-xs">vertex-neon</code>,{" "}
+                      <code className="font-mono text-xs">vertex-hydrogen</code>,{" "}
+                      <code className="font-mono text-xs">vertex-argon</code>,{" "}
+                      <code className="font-mono text-xs">vertex-carbon</code>, or{" "}
+                      <code className="font-mono text-xs">vertex-flash</code>. Select the{" "}
+                      <code className="font-mono text-xs">vertex-*</code> entry in Chat rather than a built-in{" "}
+                      <code className="font-mono text-xs">gemini-*</code> entry.
+                    </li>
+                  </ol>
+                </TabsContent>
+
+                <TabsContent value="grok" className="space-y-2.5">
+                  <div className="flex items-center justify-between gap-2">
+                    <span className="text-xs text-muted-foreground">
+                      Add to <code className="font-mono">~/.grok/config.toml</code>, export{" "}
+                      <code className="font-mono">VERTEX_PROXY_API_KEY</code>, and verify with{" "}
+                      <code className="font-mono">grok inspect</code>.
+                    </span>
+                    <CopyButton value={grokConfigToml} label="Copy TOML" size="xs" />
+                  </div>
+                  <pre className="max-h-56 overflow-auto rounded-lg border bg-muted/40 p-3 font-mono text-xs">
+                    {grokConfigToml}
+                  </pre>
+                </TabsContent>
+              </Tabs>
             </CardContent>
           </Card>
 
@@ -552,6 +594,16 @@ gcloud run deploy vertex-gemini-proxy \\
                       onChange={(e) => setTestPrompt(e.target.value)}
                     />
                   </div>
+
+                  <label className="flex items-center gap-2 text-xs text-muted-foreground cursor-pointer select-none">
+                    <input
+                      type="checkbox"
+                      checked={testStream}
+                      onChange={(e) => setTestStream(e.target.checked)}
+                      className="rounded border-input"
+                    />
+                    Stream response (SSE)
+                  </label>
 
                   <div className="flex flex-wrap gap-2">
                     <Button
@@ -697,6 +749,9 @@ gcloud run deploy vertex-gemini-proxy \\
                     </Badge>
                     <Badge variant="outline">
                       nullable unions simplified: {schemaPreview.stats.nullableUnionsSimplified}
+                    </Badge>
+                    <Badge variant="outline">
+                      $ref inlined: {schemaPreview.stats.refsInlined}
                     </Badge>
                     <Badge variant="outline">
                       keywords stripped: {schemaPreview.stats.keywordsStripped}

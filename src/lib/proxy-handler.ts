@@ -7,6 +7,7 @@ import {
   getProxyConfig,
   getVertexChatCompletionsUrl,
   resolveModelId,
+  type ProxyConfig,
 } from "./config";
 import { GcpAuthError, getGcpAccessToken, invalidateCachedGcpToken } from "./gcp-token";
 import { sanitizeChatCompletionBody, totalSchemaFixes } from "./schema-sanitizer";
@@ -16,6 +17,18 @@ interface OpenAiErrorPayload {
     message: string;
     type: string;
     code: string;
+  };
+}
+
+function buildCorsHeaders(config: ProxyConfig): Record<string, string> {
+  if (!config.corsAllowOrigin) {
+    return {};
+  }
+  return {
+    "Access-Control-Allow-Origin": config.corsAllowOrigin,
+    "Access-Control-Allow-Headers": "Authorization, Content-Type, x-api-key",
+    "Access-Control-Allow-Methods": "GET, POST, OPTIONS",
+    ...(config.corsAllowOrigin !== "*" ? { Vary: "Origin" } : {}),
   };
 }
 
@@ -44,22 +57,36 @@ export interface HandlerDeps {
   fetchImpl?: typeof fetch;
 }
 
+export function handleOptions(deps: HandlerDeps = {}): Response {
+  const config = getProxyConfig(deps.env ?? process.env);
+  return new Response(null, {
+    status: 204,
+    headers: {
+      ...buildCorsHeaders(config),
+      "Access-Control-Max-Age": "86400",
+    },
+  });
+}
+
 export async function handleListModels(
   request: Request,
   deps: HandlerDeps = {}
 ): Promise<Response> {
   const env = deps.env ?? process.env;
+  const config = getProxyConfig(env);
+  const corsHeaders = buildCorsHeaders(config);
+
   const auth = verifyProxyAuth(request.headers, env);
   if (!auth.ok) {
     return openAiError(
       auth.message ?? "Unauthorized",
       auth.status ?? 401,
       auth.code ?? "unauthorized",
-      auth.status === 503 ? "server_error" : "authentication_error"
+      auth.status === 503 ? "server_error" : "authentication_error",
+      corsHeaders
     );
   }
 
-  const config = getProxyConfig(env);
   // Advertise clean vertex-* aliases first (no "gemini-" substring so editors stay on the override),
   // followed by the canonical google/gemini-* Vertex IDs.
   const aliasEntries = config.allowedModels.map((model) => ({
@@ -89,6 +116,7 @@ export async function handleListModels(
       headers: {
         "Content-Type": "application/json; charset=utf-8",
         "Cache-Control": "no-store",
+        ...corsHeaders,
       },
     }
   );
@@ -100,24 +128,29 @@ export async function handleGetModel(
   deps: HandlerDeps = {}
 ): Promise<Response> {
   const env = deps.env ?? process.env;
+  const config = getProxyConfig(env);
+  const corsHeaders = buildCorsHeaders(config);
+
   const auth = verifyProxyAuth(request.headers, env);
   if (!auth.ok) {
     return openAiError(
       auth.message ?? "Unauthorized",
       auth.status ?? 401,
       auth.code ?? "unauthorized",
-      auth.status === 503 ? "server_error" : "authentication_error"
+      auth.status === 503 ? "server_error" : "authentication_error",
+      corsHeaders
     );
   }
 
-  const config = getProxyConfig(env);
   const resolved = resolveModelId(requestedId, config);
-  const found = config.allowedModels.find((m) => m.id === resolved);
+  const found = config.allowedModelMap.get(resolved);
   if (!found) {
     return openAiError(
       `Model '${requestedId}' is not in the proxy allowlist.`,
       404,
-      "model_not_found"
+      "model_not_found",
+      "invalid_request_error",
+      corsHeaders
     );
   }
 
@@ -135,60 +168,122 @@ export async function handleGetModel(
       headers: {
         "Content-Type": "application/json; charset=utf-8",
         "Cache-Control": "no-store",
+        ...corsHeaders,
       },
     }
   );
 }
 
+function payloadTooLargeResponse(maxBytes: number, corsHeaders: Record<string, string>): Response {
+  const limitMb = Math.max(1, Math.floor(maxBytes / (1024 * 1024)));
+  return openAiError(
+    `Request body exceeds the ${limitMb} MiB proxy limit.`,
+    413,
+    "payload_too_large",
+    "invalid_request_error",
+    corsHeaders
+  );
+}
+
 async function readJsonBodyWithLimit(
   request: Request,
-  maxBytes: number
+  maxBytes: number,
+  corsHeaders: Record<string, string>
 ): Promise<{ ok: true; data: Record<string, unknown> } | { ok: false; response: Response }> {
   const contentLength = request.headers.get("content-length");
   if (contentLength) {
     const declared = Number.parseInt(contentLength, 10);
     if (Number.isFinite(declared) && declared > maxBytes) {
-      return {
-        ok: false,
-        response: openAiError(
-          `Request body exceeds the ${Math.floor(maxBytes / (1024 * 1024))} MiB proxy limit.`,
-          413,
-          "payload_too_large"
-        ),
-      };
+      return { ok: false, response: payloadTooLargeResponse(maxBytes, corsHeaders) };
     }
   }
 
-  const rawBuffer = await request.arrayBuffer();
-  if (rawBuffer.byteLength > maxBytes) {
-    return {
-      ok: false,
-      response: openAiError(
-        `Request body exceeds the ${Math.floor(maxBytes / (1024 * 1024))} MiB proxy limit.`,
-        413,
-        "payload_too_large"
-      ),
-    };
+  let rawBytes: Uint8Array;
+  if (request.body) {
+    // Stream chunks and abort immediately if cumulative size exceeds maxBytes (prevents chunked OOM).
+    const reader = request.body.getReader();
+    const chunks: Uint8Array[] = [];
+    let totalBytes = 0;
+    try {
+      while (true) {
+        const { done, value } = await reader.read();
+        if (done) break;
+        if (!value) continue;
+        totalBytes += value.byteLength;
+        if (totalBytes > maxBytes) {
+          await reader.cancel().catch(() => {});
+          return { ok: false, response: payloadTooLargeResponse(maxBytes, corsHeaders) };
+        }
+        chunks.push(value);
+      }
+    } catch {
+      return {
+        ok: false,
+        response: openAiError(
+          "Failed to read request body.",
+          400,
+          "invalid_body",
+          "invalid_request_error",
+          corsHeaders
+        ),
+      };
+    }
+
+    if (chunks.length === 1) {
+      rawBytes = chunks[0];
+    } else {
+      rawBytes = new Uint8Array(totalBytes);
+      let offset = 0;
+      for (const chunk of chunks) {
+        rawBytes.set(chunk, offset);
+        offset += chunk.byteLength;
+      }
+    }
+  } else {
+    const rawBuffer = await request.arrayBuffer();
+    if (rawBuffer.byteLength > maxBytes) {
+      return { ok: false, response: payloadTooLargeResponse(maxBytes, corsHeaders) };
+    }
+    rawBytes = new Uint8Array(rawBuffer);
   }
 
   let parsed: unknown;
   try {
-    parsed = JSON.parse(new TextDecoder("utf-8").decode(rawBuffer));
+    parsed = JSON.parse(new TextDecoder("utf-8").decode(rawBytes));
   } catch {
     return {
       ok: false,
-      response: openAiError("Request body must be valid JSON.", 400, "invalid_json"),
+      response: openAiError(
+        "Request body must be valid JSON.",
+        400,
+        "invalid_json",
+        "invalid_request_error",
+        corsHeaders
+      ),
     };
   }
 
   if (typeof parsed !== "object" || parsed === null || Array.isArray(parsed)) {
     return {
       ok: false,
-      response: openAiError("Request body must be a JSON object.", 400, "invalid_json"),
+      response: openAiError(
+        "Request body must be a JSON object.",
+        400,
+        "invalid_json",
+        "invalid_request_error",
+        corsHeaders
+      ),
     };
   }
 
   return { ok: true, data: parsed as Record<string, unknown> };
+}
+
+class UpstreamTimeoutError extends Error {
+  constructor() {
+    super("Vertex AI upstream timed out before sending response headers.");
+    this.name = "UpstreamTimeoutError";
+  }
 }
 
 async function forwardToVertex(
@@ -197,6 +292,7 @@ async function forwardToVertex(
   accessToken: string,
   quotaProjectId: string | undefined,
   timeoutMs: number,
+  clientSignal: AbortSignal | undefined,
   fetchImpl: typeof fetch
 ): Promise<Response> {
   const headers: Record<string, string> = {
@@ -208,7 +304,22 @@ async function forwardToVertex(
   }
 
   const controller = new AbortController();
-  const timeout = setTimeout(() => controller.abort(), timeoutMs);
+  let timedOut = false;
+  const timeout = setTimeout(() => {
+    timedOut = true;
+    controller.abort();
+  }, timeoutMs);
+
+  const onClientAbort = () => controller.abort();
+  if (clientSignal) {
+    if (clientSignal.aborted) {
+      clearTimeout(timeout);
+      controller.abort();
+    } else {
+      clientSignal.addEventListener("abort", onClientAbort, { once: true });
+    }
+  }
+
   try {
     return await fetchImpl(url, {
       method: "POST",
@@ -216,8 +327,16 @@ async function forwardToVertex(
       body: payloadJson,
       signal: controller.signal,
     });
+  } catch (err) {
+    if (timedOut) {
+      throw new UpstreamTimeoutError();
+    }
+    throw err;
   } finally {
     clearTimeout(timeout);
+    if (clientSignal) {
+      clientSignal.removeEventListener("abort", onClientAbort);
+    }
   }
 }
 
@@ -227,6 +346,8 @@ export async function handleChatCompletions(
 ): Promise<Response> {
   const env = deps.env ?? process.env;
   const fetchImpl = deps.fetchImpl ?? fetch;
+  const config = getProxyConfig(env);
+  const corsHeaders = buildCorsHeaders(config);
 
   const auth = verifyProxyAuth(request.headers, env);
   if (!auth.ok) {
@@ -234,11 +355,11 @@ export async function handleChatCompletions(
       auth.message ?? "Unauthorized",
       auth.status ?? 401,
       auth.code ?? "unauthorized",
-      auth.status === 503 ? "server_error" : "authentication_error"
+      auth.status === 503 ? "server_error" : "authentication_error",
+      corsHeaders
     );
   }
 
-  const config = getProxyConfig(env);
   const rateKey = getAuthenticatedRateLimitKey(env);
   const rate = checkRateLimit(rateKey, config.rateLimitPerMinute);
   if (!rate.allowed) {
@@ -247,7 +368,7 @@ export async function handleChatCompletions(
       429,
       "rate_limit_exceeded",
       "rate_limit_error",
-      { "Retry-After": String(rate.retryAfterSeconds) }
+      { ...corsHeaders, "Retry-After": String(rate.retryAfterSeconds) }
     );
   }
 
@@ -256,30 +377,37 @@ export async function handleChatCompletions(
       "Vertex GCP project ID is not configured. Set VERTEX_PROJECT_ID (or GOOGLE_CLOUD_PROJECT) or provide GCP_CREDENTIALS_JSON containing project_id / quota_project_id.",
       503,
       "vertex_project_not_configured",
-      "server_error"
+      "server_error",
+      corsHeaders
     );
   }
 
-  const parsed = await readJsonBodyWithLimit(request, config.maxBodyBytes);
+  const parsed = await readJsonBodyWithLimit(request, config.maxBodyBytes, corsHeaders);
   if (!parsed.ok) {
     return parsed.response;
   }
 
   const rawModel = parsed.data.model;
   if (typeof rawModel !== "string" || !rawModel.trim()) {
-    return openAiError("Missing required string field 'model'.", 400, "missing_model");
+    return openAiError(
+      "Missing required string field 'model'.",
+      400,
+      "missing_model",
+      "invalid_request_error",
+      corsHeaders
+    );
   }
 
   const resolvedModelId = resolveModelId(rawModel, config);
-  const allowedIds = new Set(config.allowedModels.map((m) => m.id));
-  if (!allowedIds.has(resolvedModelId)) {
+  if (!config.allowedModelMap.has(resolvedModelId)) {
     const allowedAliases = config.allowedModels.map((m) => m.alias).join(", ");
+    const allowedIds = [...config.allowedModelMap.keys()].join(", ");
     return openAiError(
-      `Model '${rawModel.trim()}' is not allowlisted on this proxy. Use one of these aliases: ${allowedAliases} (canonical IDs: ${[
-        ...allowedIds,
-      ].join(", ")}).`,
+      `Model '${rawModel.trim()}' is not allowlisted on this proxy. Use one of these aliases: ${allowedAliases} (canonical IDs: ${allowedIds}).`,
       400,
-      "model_not_allowed"
+      "model_not_allowed",
+      "invalid_request_error",
+      corsHeaders
     );
   }
 
@@ -306,13 +434,14 @@ export async function handleChatCompletions(
     });
   } catch (err) {
     if (err instanceof GcpAuthError) {
-      return openAiError(err.message, err.status, err.code, "server_error");
+      return openAiError(err.message, err.status, err.code, "server_error", corsHeaders);
     }
     return openAiError(
       "Failed to obtain a GCP access token for Vertex AI.",
       502,
       "gcp_auth_error",
-      "server_error"
+      "server_error",
+      corsHeaders
     );
   }
 
@@ -324,41 +453,61 @@ export async function handleChatCompletions(
       tokenInfo.accessToken,
       tokenInfo.quotaProjectId,
       config.upstreamTimeoutMs,
+      request.signal,
       fetchImpl
     );
 
     if (upstreamRes.status === 401) {
-      invalidateCachedGcpToken();
+      // Drain/cancel the failed response body before retrying so the underlying socket is released.
+      await upstreamRes.body?.cancel().catch(() => {});
       const freshToken = await getGcpAccessToken({
         projectId: config.vertexProjectId,
         env,
         fetchImpl,
         forceRefresh: true,
+        failedToken: tokenInfo.accessToken,
       });
+      if (freshToken.accessToken === tokenInfo.accessToken) {
+        invalidateCachedGcpToken();
+      }
       upstreamRes = await forwardToVertex(
         vertexUrl,
         payloadJson,
         freshToken.accessToken,
         freshToken.quotaProjectId,
         config.upstreamTimeoutMs,
+        request.signal,
         fetchImpl
       );
     }
   } catch (err) {
-    const isAbort = err instanceof Error && err.name === "AbortError";
+    if (err instanceof GcpAuthError) {
+      return openAiError(err.message, err.status, err.code, "server_error", corsHeaders);
+    }
+    if (err instanceof UpstreamTimeoutError) {
+      return openAiError(err.message, 504, "upstream_timeout", "server_error", corsHeaders);
+    }
+    if (request.signal.aborted) {
+      return openAiError(
+        "Client closed the request before Vertex AI responded.",
+        499,
+        "client_closed_request",
+        "invalid_request_error",
+        corsHeaders
+      );
+    }
     return openAiError(
-      isAbort
-        ? "Vertex AI upstream timed out before sending response headers."
-        : "Failed to reach the Vertex AI upstream endpoint.",
-      isAbort ? 504 : 502,
-      isAbort ? "upstream_timeout" : "upstream_unreachable",
-      "server_error"
+      "Failed to reach the Vertex AI upstream endpoint.",
+      502,
+      "upstream_unreachable",
+      "server_error",
+      corsHeaders
     );
   }
 
   const upstreamContentType = upstreamRes.headers.get("content-type") || "application/json";
-  const isEventStream =
-    upstreamContentType.includes("text/event-stream") || outgoingBody.stream === true;
+  const isEventStream = upstreamContentType.includes("text/event-stream");
+  const rateHeaders = { "X-RateLimit-Remaining": String(rate.remaining) };
 
   if (upstreamRes.ok && isEventStream && upstreamRes.body) {
     return new Response(upstreamRes.body, {
@@ -370,6 +519,8 @@ export async function handleChatCompletions(
         "X-Accel-Buffering": "no",
         "X-Proxy-Resolved-Model": resolvedModelId,
         "X-Proxy-Schema-Fixes": String(schemaFixCount),
+        ...rateHeaders,
+        ...corsHeaders,
       },
     });
   }
@@ -384,6 +535,8 @@ export async function handleChatCompletions(
       "Cache-Control": "no-store",
       "X-Proxy-Resolved-Model": resolvedModelId,
       "X-Proxy-Schema-Fixes": String(schemaFixCount),
+      ...rateHeaders,
+      ...corsHeaders,
     },
   });
 }

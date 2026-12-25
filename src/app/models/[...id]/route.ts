@@ -1,4 +1,4 @@
-import { handleGetModel } from "@/lib/proxy-handler";
+import { handleGetModel, handleOptions } from "@/lib/proxy-handler";
 
 export async function GET(
   request: Request,
@@ -7,4 +7,8 @@ export async function GET(
   const { id } = await context.params;
   const modelId = id.join("/");
   return handleGetModel(request, modelId);
+}
+
+export function OPTIONS(): Response {
+  return handleOptions();
 }

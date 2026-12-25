@@ -36,10 +36,31 @@ If `gcloud config get-value project` is already set, `--project` can be omitted.
    - Enable **Use OpenAI-Compatible API Key** and paste the key.
    - Set **OpenAI-Compatible Base URL** to `http://127.0.0.1:4000/v1`.
      *(Note: if your Cursor version routes API-key requests through Cursor's cloud backend, `127.0.0.1` won't be reachable — expose it over HTTPS with `cloudflared tunnel --url http://127.0.0.1:4000` and use `https://<tunnel-host>/v1`.)*
-3. Click **+ Add Custom Model** and add one or both aliases (Cursor only routes models **without** `"gemini-"` or `"claude-"` in their name through the OpenAI-Compatible key):
+3. Click **+ Add Custom Model** and add one or more aliases (Cursor only routes models **without** `"gemini-"` or `"claude-"` in their name through the OpenAI-Compatible key):
    - `vertex-neon` → `google/gemini-4-neon`
+   - `vertex-hydrogen` → `google/gemini-4-hydrogen`
+   - `vertex-argon` → `google/gemini-4-argon`
+   - `vertex-carbon` → `google/gemini-4-carbon`
    - `vertex-flash` → `google/gemini-3.8-flash`
 4. Toggle the model **ON** and select it from the Cursor Chat model picker.
+
+## Configure Grok Build
+
+Add to `~/.grok/config.toml`:
+
+```toml
+[models]
+default = "vertex-neon"
+
+[model.vertex-neon]
+model = "vertex-neon"
+base_url = "http://127.0.0.1:4000/v1"
+name = "Gemini 4 Neon (Vertex)"
+env_key = "VERTEX_PROXY_API_KEY"
+api_backend = "chat_completions"
+```
+
+Export `VERTEX_PROXY_API_KEY` from `~/.config/vertex-openai-proxy/env` and run `grok inspect`.
 
 ## Helper Scripts & Files
 

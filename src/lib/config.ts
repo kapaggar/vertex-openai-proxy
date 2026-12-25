@@ -72,11 +72,13 @@ export interface ProxyConfig {
   vertexLocation: string;
   vertexApiVersion: VertexApiVersion;
   allowedModels: GeminiModelInfo[];
+  allowedModelMap: ReadonlyMap<string, GeminiModelInfo>;
   modelAliases: Record<string, string>;
   sanitizeToolSchemas: boolean;
   maxBodyBytes: number;
   upstreamTimeoutMs: number;
   rateLimitPerMinute: number;
+  corsAllowOrigin: string | null;
 }
 
 export type GcpAuthMode =
@@ -166,7 +168,28 @@ function deriveAliasForModel(id: string): string {
   return `vertex-${stripped}`;
 }
 
-export function getProxyConfig(env: EnvMap = process.env): ProxyConfig {
+function computeConfigCacheKey(env: EnvMap): string {
+  return [
+    env.VERTEX_PROJECT_ID ?? "",
+    env.GOOGLE_CLOUD_PROJECT ?? "",
+    env.GCP_CREDENTIALS_JSON ?? "",
+    env.VERTEX_LOCATION ?? "",
+    env.GOOGLE_CLOUD_LOCATION ?? "",
+    env.VERTEX_API_VERSION ?? "",
+    env.ALLOWED_MODELS ?? "",
+    env.MODEL_ALIASES_JSON ?? "",
+    env.SANITIZE_TOOL_SCHEMAS ?? "",
+    env.MAX_BODY_BYTES ?? "",
+    env.UPSTREAM_TIMEOUT_MS ?? "",
+    env.RATE_LIMIT_PER_MINUTE ?? "",
+    env.CORS_ALLOW_ORIGIN ?? "",
+  ].join("\0");
+}
+
+let cachedConfigKey: string | null = null;
+let cachedConfigValue: ProxyConfig | null = null;
+
+function buildProxyConfig(env: EnvMap): ProxyConfig {
   const vertexProjectId = resolveVertexProjectId(env);
 
   const rawLocation = (
@@ -184,10 +207,15 @@ export function getProxyConfig(env: EnvMap = process.env): ProxyConfig {
   const rawAllowed = env.ALLOWED_MODELS?.trim();
   let allowedModels: GeminiModelInfo[];
   if (rawAllowed) {
+    const seen = new Set<string>();
     const ids = rawAllowed
       .split(",")
       .map((s) => s.trim())
-      .filter((s) => MODEL_ID_RE.test(s));
+      .filter((s) => {
+        if (!MODEL_ID_RE.test(s) || seen.has(s)) return false;
+        seen.add(s);
+        return true;
+      });
     allowedModels =
       ids.length > 0
         ? ids.map((id) => {
@@ -209,6 +237,11 @@ export function getProxyConfig(env: EnvMap = process.env): ProxyConfig {
     allowedModels = [...DEFAULT_GEMINI_MODELS];
   }
 
+  const allowedModelMap = new Map<string, GeminiModelInfo>();
+  for (const model of allowedModels) {
+    allowedModelMap.set(model.id, model);
+  }
+
   // Build alias map without "gemini-" or "claude-" so editors route through the OpenAI override.
   const modelAliases: Record<string, string> = {};
   for (const model of allowedModels) {
@@ -222,9 +255,8 @@ export function getProxyConfig(env: EnvMap = process.env): ProxyConfig {
   if (rawCustomAliases) {
     try {
       const parsed = JSON.parse(rawCustomAliases) as Record<string, unknown>;
-      const allowedSet = new Set(allowedModels.map((m) => m.id));
       for (const [alias, target] of Object.entries(parsed)) {
-        if (typeof target === "string" && allowedSet.has(target.trim())) {
+        if (typeof target === "string" && allowedModelMap.has(target.trim())) {
           modelAliases[alias.trim().toLowerCase()] = target.trim();
         }
       }
@@ -233,17 +265,33 @@ export function getProxyConfig(env: EnvMap = process.env): ProxyConfig {
     }
   }
 
+  const rawCorsOrigin = env.CORS_ALLOW_ORIGIN?.trim() || "";
+  const corsAllowOrigin = rawCorsOrigin.length > 0 ? rawCorsOrigin : null;
+
   return {
     vertexProjectId,
     vertexLocation,
     vertexApiVersion,
     allowedModels,
+    allowedModelMap,
     modelAliases,
     sanitizeToolSchemas: parseBool(env.SANITIZE_TOOL_SCHEMAS, true),
     maxBodyBytes: parsePositiveInt(env.MAX_BODY_BYTES, 10 * 1024 * 1024, 1024, 50 * 1024 * 1024),
     upstreamTimeoutMs: parsePositiveInt(env.UPSTREAM_TIMEOUT_MS, 120_000, 5_000, 300_000),
     rateLimitPerMinute: parsePositiveInt(env.RATE_LIMIT_PER_MINUTE, 120, 1, 10_000),
+    corsAllowOrigin,
   };
+}
+
+export function getProxyConfig(env: EnvMap = process.env): ProxyConfig {
+  const key = computeConfigCacheKey(env);
+  if (cachedConfigValue && cachedConfigKey === key) {
+    return cachedConfigValue;
+  }
+  const built = buildProxyConfig(env);
+  cachedConfigKey = key;
+  cachedConfigValue = built;
+  return built;
 }
 
 export function resolveModelId(rawModel: string, config: ProxyConfig): string {
@@ -262,8 +310,14 @@ export function getVertexChatCompletionsUrl(config: ProxyConfig): string {
   if (!config.vertexProjectId) {
     throw new Error("Vertex project ID is not configured.");
   }
-  // Fixed Google Vertex AI host prevents SSRF via environment or request input.
-  return `https://aiplatform.googleapis.com/${config.vertexApiVersion}/projects/${encodeURIComponent(
+  // Global uses aiplatform.googleapis.com; regional locations require <location>-aiplatform.googleapis.com.
+  // Location is validated against LOCATION_RE to prevent SSRF via environment or request input.
+  const host =
+    config.vertexLocation === "global"
+      ? "aiplatform.googleapis.com"
+      : `${config.vertexLocation}-aiplatform.googleapis.com`;
+
+  return `https://${host}/${config.vertexApiVersion}/projects/${encodeURIComponent(
     config.vertexProjectId
   )}/locations/${encodeURIComponent(
     config.vertexLocation

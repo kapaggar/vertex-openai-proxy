@@ -11,6 +11,21 @@ function sha256Buffer(value: string): Buffer {
   return crypto.createHash("sha256").update(value, "utf8").digest();
 }
 
+let cachedExpectedKey: string | null = null;
+let cachedExpectedHash: Buffer | null = null;
+let cachedRateLimitKey: string | null = null;
+
+function getExpectedKeyHash(expectedKey: string): Buffer {
+  if (cachedExpectedKey === expectedKey && cachedExpectedHash) {
+    return cachedExpectedHash;
+  }
+  const hash = sha256Buffer(expectedKey);
+  cachedExpectedKey = expectedKey;
+  cachedExpectedHash = hash;
+  cachedRateLimitKey = `key:${hash.toString("hex").slice(0, 16)}`;
+  return hash;
+}
+
 export function constantTimeEqual(a: string, b: string): boolean {
   const hashA = sha256Buffer(a);
   const hashB = sha256Buffer(b);
@@ -59,7 +74,9 @@ export function verifyProxyAuth(
     };
   }
 
-  if (!constantTimeEqual(provided, expectedKey)) {
+  const expectedHash = getExpectedKeyHash(expectedKey);
+  const providedHash = sha256Buffer(provided);
+  if (!crypto.timingSafeEqual(providedHash, expectedHash)) {
     return {
       ok: false,
       status: 401,
@@ -73,6 +90,7 @@ export function verifyProxyAuth(
 
 interface RateLimitBucket {
   timestamps: number[];
+  head: number;
 }
 
 const rateBuckets = new Map<string, RateLimitBucket>();
@@ -92,14 +110,23 @@ export function checkRateLimit(
   const cutoff = now - windowMs;
   let bucket = rateBuckets.get(bucketKey);
   if (!bucket) {
-    bucket = { timestamps: [] };
+    bucket = { timestamps: [], head: 0 };
     rateBuckets.set(bucketKey, bucket);
   }
 
-  bucket.timestamps = bucket.timestamps.filter((ts) => ts > cutoff);
+  // O(1) amortized eviction using a head pointer instead of allocating a filtered array per request.
+  while (bucket.head < bucket.timestamps.length && bucket.timestamps[bucket.head] <= cutoff) {
+    bucket.head += 1;
+  }
 
-  if (bucket.timestamps.length >= limitPerWindow) {
-    const oldest = bucket.timestamps[0] ?? now;
+  const activeCount = bucket.timestamps.length - bucket.head;
+  if (bucket.head > 0 && (activeCount === 0 || (bucket.head >= 64 && bucket.head * 2 >= bucket.timestamps.length))) {
+    bucket.timestamps = bucket.timestamps.slice(bucket.head);
+    bucket.head = 0;
+  }
+
+  if (activeCount >= limitPerWindow) {
+    const oldest = bucket.timestamps[bucket.head] ?? now;
     const retryAfterMs = Math.max(1_000, oldest + windowMs - now);
     return {
       allowed: false,
@@ -109,6 +136,7 @@ export function checkRateLimit(
   }
 
   bucket.timestamps.push(now);
+  const newActiveCount = activeCount + 1;
 
   if (rateBuckets.size > 128) {
     for (const [key, entry] of rateBuckets.entries()) {
@@ -121,7 +149,7 @@ export function checkRateLimit(
 
   return {
     allowed: true,
-    remaining: Math.max(0, limitPerWindow - bucket.timestamps.length),
+    remaining: Math.max(0, limitPerWindow - newActiveCount),
     retryAfterSeconds: 0,
   };
 }
@@ -135,5 +163,9 @@ export function getAuthenticatedRateLimitKey(
   env: Record<string, string | undefined> = process.env
 ): string {
   const configuredKey = env.PROXY_API_KEY?.trim() || "unconfigured";
-  return `key:${sha256Buffer(configuredKey).toString("hex").slice(0, 16)}`;
+  if (cachedExpectedKey === configuredKey && cachedRateLimitKey) {
+    return cachedRateLimitKey;
+  }
+  getExpectedKeyHash(configuredKey);
+  return cachedRateLimitKey!;
 }

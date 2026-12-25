@@ -23,6 +23,7 @@ import {
   handleChatCompletions,
   handleGetModel,
   handleListModels,
+  handleOptions,
 } from "../src/lib/proxy-handler";
 import { sanitizeChatCompletionBody, sanitizeToolParameters } from "../src/lib/schema-sanitizer";
 
@@ -77,7 +78,7 @@ describe("config, aliases, and health", () => {
     assert.equal(fromGoogleEnv.vertexLocation, "us-central1");
     assert.equal(
       getVertexChatCompletionsUrl(fromGoogleEnv),
-      "https://aiplatform.googleapis.com/v1/projects/override-gcp-project-99/locations/us-central1/endpoints/openapi/chat/completions"
+      "https://us-central1-aiplatform.googleapis.com/v1/projects/override-gcp-project-99/locations/us-central1/endpoints/openapi/chat/completions"
     );
   });
 
@@ -205,6 +206,97 @@ describe("tool-schema sanitizer", () => {
     const { body: sanitized, stats } = sanitizeChatCompletionBody(body);
     assert.deepEqual(sanitized, body);
     assert.equal(stats.constRewritten, 0);
+    assert.equal(stats.payloadFieldsNormalized, 0);
+  });
+
+  it("inlines local $ref/$defs (with cycle protection), strips additionalProperties, and normalizes Grok/Cursor payloads", () => {
+    const rawBody = {
+      model: "google/gemini-4-neon",
+      store: false,
+      service_tier: "default",
+      metadata: { source: "cursor" },
+      max_completion_tokens: 4096,
+      messages: [
+        { role: "developer", content: "You are a coding assistant." },
+        { role: "user", content: "Hello" },
+      ],
+      response_format: {
+        type: "json_schema",
+        json_schema: {
+          name: "reply",
+          strict: true,
+          schema: {
+            type: "object",
+            additionalProperties: false,
+            properties: { ok: { type: "boolean" } },
+            required: ["ok", "missing_field"],
+          },
+        },
+      },
+      tools: [
+        {
+          type: "function",
+          function: {
+            name: "edit_file",
+            strict: true,
+            parameters: {
+              $defs: {
+                PathSpec: { type: "string", description: "Relative file path" },
+                Node: {
+                  type: "object",
+                  properties: {
+                    name: { type: "string" },
+                    child: { $ref: "#/$defs/Node" },
+                  },
+                },
+              },
+              additionalProperties: false,
+              properties: {
+                path: { $ref: "#/$defs/PathSpec" },
+                tree: { $ref: "#/$defs/Node" },
+                limit: { anyOf: [{ type: "integer" }, { type: "null", title: "None" }] },
+                value: { type: ["string", "integer", "null"] },
+              },
+              required: ["path", "dangling_prop"],
+            },
+          },
+        },
+      ],
+    };
+
+    const { body: out, stats } = sanitizeChatCompletionBody(rawBody);
+    assert.equal("store" in out, false);
+    assert.equal("service_tier" in out, false);
+    assert.equal("metadata" in out, false);
+    assert.equal("max_completion_tokens" in out, false);
+    assert.equal(out.max_tokens, 4096);
+
+    const messages = out.messages as Array<{ role: string }>;
+    assert.equal(messages[0].role, "system");
+    assert.equal(messages[1].role, "user");
+
+    const rf = out.response_format as {
+      json_schema: { strict?: boolean; schema: { additionalProperties?: boolean; required: string[] } };
+    };
+    assert.equal("strict" in rf.json_schema, false);
+    assert.equal("additionalProperties" in rf.json_schema.schema, false);
+    assert.deepEqual(rf.json_schema.schema.required, ["ok"]);
+
+    const toolFn = (out.tools as Array<{ function: Record<string, unknown> }>)[0].function;
+    assert.equal("strict" in toolFn, false);
+    const params = toolFn.parameters as Record<string, unknown>;
+    assert.equal(params.type, "object");
+    assert.equal("$defs" in params, false);
+    assert.equal("additionalProperties" in params, false);
+    assert.deepEqual(params.required, ["path"]);
+
+    const props = params.properties as Record<string, Record<string, unknown>>;
+    assert.equal(props.path.type, "string");
+    assert.equal(props.path.description, "Relative file path");
+    assert.equal(props.limit.type, "integer");
+    assert.deepEqual(props.value.anyOf, [{ type: "string" }, { type: "integer" }]);
+    assert.ok(stats.refsInlined >= 2);
+    assert.ok(stats.payloadFieldsNormalized >= 6);
   });
 });
 
@@ -274,6 +366,86 @@ describe("GCP token minter", () => {
     assert.equal(token.mode, "authorized_user");
     assert.equal(token.quotaProjectId, TEST_PROJECT_ID);
     assert.equal(token.accessToken, "ya29.mock-adc-token");
+  });
+
+  it("coalesces concurrent failedToken force-refreshes and handles credential rotation", async () => {
+    const saA = generateTestServiceAccountJson("project-alpha-12345");
+    const saB = generateTestServiceAccountJson("project-beta-67890");
+    let tokenCalls = 0;
+
+    const mockFetch: typeof fetch = async () => {
+      tokenCalls += 1;
+      await new Promise((r) => setTimeout(r, 15));
+      return new Response(
+        JSON.stringify({ access_token: `ya29.rotated-${tokenCalls}`, expires_in: 3600 }),
+        { status: 200, headers: { "Content-Type": "application/json" } }
+      );
+    };
+
+    const envA = { GCP_CREDENTIALS_JSON: saA };
+    const initial = await getGcpAccessToken({
+      projectId: "project-alpha-12345",
+      env: envA,
+      fetchImpl: mockFetch,
+    });
+    assert.equal(initial.accessToken, "ya29.rotated-1");
+
+    // Two concurrent 401 retries referencing the same failedToken share one OAuth refresh.
+    const [r1, r2] = await Promise.all([
+      getGcpAccessToken({
+        projectId: "project-alpha-12345",
+        env: envA,
+        fetchImpl: mockFetch,
+        forceRefresh: true,
+        failedToken: initial.accessToken,
+      }),
+      getGcpAccessToken({
+        projectId: "project-alpha-12345",
+        env: envA,
+        fetchImpl: mockFetch,
+        forceRefresh: true,
+        failedToken: initial.accessToken,
+      }),
+    ]);
+    assert.equal(r1.accessToken, "ya29.rotated-2");
+    assert.equal(r2.accessToken, "ya29.rotated-2");
+    assert.equal(tokenCalls, 2);
+
+    // Switching credentials automatically misses the old cache without manual invalidation.
+    const rotatedCreds = await getGcpAccessToken({
+      projectId: "project-beta-67890",
+      env: { GCP_CREDENTIALS_JSON: saB },
+      fetchImpl: mockFetch,
+    });
+    assert.equal(rotatedCreds.accessToken, "ya29.rotated-3");
+    assert.equal(tokenCalls, 3);
+  });
+
+  it("times out stalled OAuth token requests with GcpAuthError 504", async () => {
+    const saJson = generateTestServiceAccountJson();
+    const hangingFetch: typeof fetch = (_input, init) =>
+      new Promise((_resolve, reject) => {
+        init?.signal?.addEventListener("abort", () => {
+          const err = new Error("Aborted");
+          err.name = "AbortError";
+          reject(err);
+        });
+      });
+
+    await assert.rejects(
+      () =>
+        getGcpAccessToken({
+          projectId: TEST_PROJECT_ID,
+          env: { GCP_CREDENTIALS_JSON: saJson },
+          fetchImpl: hangingFetch,
+          timeoutMs: 25,
+        }),
+      (err: unknown) =>
+        err instanceof Error &&
+        err.name === "GcpAuthError" &&
+        (err as { status?: number; code?: string }).status === 504 &&
+        (err as { code?: string }).code === "gcp_token_timeout"
+    );
   });
 });
 
@@ -437,5 +609,79 @@ describe("proxy HTTP handlers", () => {
     const bodyText = await res.text();
     assert.ok(bodyText.includes('data: {"choices":[{"delta":{"content":"OK"}}]}'));
     assert.ok(bodyText.includes("data: [DONE]"));
+  });
+
+  it("aborts chunked bodies exceeding MAX_BODY_BYTES with 413 without buffering everything", async () => {
+    const env = {
+      PROXY_API_KEY: "proxy-key",
+      VERTEX_PROJECT_ID: TEST_PROJECT_ID,
+      MAX_BODY_BYTES: "2048",
+    };
+    let chunksPulled = 0;
+    const stream = new ReadableStream<Uint8Array>({
+      pull(controller) {
+        chunksPulled += 1;
+        controller.enqueue(new Uint8Array(1500).fill(97));
+        if (chunksPulled >= 10) controller.close();
+      },
+    });
+    const req = new Request("https://proxy.example/v1/chat/completions", {
+      method: "POST",
+      headers: { Authorization: "Bearer proxy-key", "Content-Type": "application/json" },
+      body: stream,
+      duplex: "half",
+    } as RequestInit);
+
+    const res = await handleChatCompletions(req, { env });
+    assert.equal(res.status, 413);
+    assert.ok(chunksPulled <= 3);
+  });
+
+  it("propagates client abort to upstream fetch and supports CORS OPTIONS preflight", async () => {
+    const saJson = generateTestServiceAccountJson();
+    const env = {
+      PROXY_API_KEY: "proxy-key",
+      GCP_CREDENTIALS_JSON: saJson,
+      CORS_ALLOW_ORIGIN: "https://editor.example",
+    };
+
+    const optRes = handleOptions({ env });
+    assert.equal(optRes.status, 204);
+    assert.equal(optRes.headers.get("access-control-allow-origin"), "https://editor.example");
+
+    let upstreamAborted = false;
+    const mockFetch: typeof fetch = async (input, init) => {
+      if (String(input) === "https://oauth2.googleapis.com/token") {
+        return new Response(
+          JSON.stringify({ access_token: "ya29.abort-test", expires_in: 3600 }),
+          { status: 200, headers: { "Content-Type": "application/json" } }
+        );
+      }
+      return new Promise<Response>((_resolve, reject) => {
+        init?.signal?.addEventListener("abort", () => {
+          upstreamAborted = true;
+          const err = new Error("Aborted");
+          err.name = "AbortError";
+          reject(err);
+        });
+      });
+    };
+
+    const clientAc = new AbortController();
+    const req = new Request("https://proxy.example/v1/chat/completions", {
+      method: "POST",
+      headers: { Authorization: "Bearer proxy-key", "Content-Type": "application/json" },
+      body: JSON.stringify({
+        model: "vertex-neon",
+        messages: [{ role: "user", content: "hi" }],
+      }),
+      signal: clientAc.signal,
+    });
+
+    setTimeout(() => clientAc.abort(), 20);
+    const res = await handleChatCompletions(req, { env, fetchImpl: mockFetch });
+    assert.equal(upstreamAborted, true);
+    assert.equal(res.status, 499);
+    assert.equal(res.headers.get("access-control-allow-origin"), "https://editor.example");
   });
 });

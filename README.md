@@ -22,10 +22,10 @@ A durable HTTPS OpenAI-compatible proxy that bridges Chat Completions clients to
   - Keyless GCP Metadata Server (`GCP_USE_METADATA_SERVER=true`) for Cloud Run / GCE / GKE.
   - Project ID is resolved from `VERTEX_PROJECT_ID` / `GOOGLE_CLOUD_PROJECT`, or automatically inferred from `project_id` / `quota_project_id` inside `GCP_CREDENTIALS_JSON` (no hardcoded project IDs).
   - Tokens are cached in memory, refreshed 5 minutes before expiry with in-flight deduplication, and retried once on an upstream `401`.
-- **Fixed Vertex upstream host**: Only forwards to `https://aiplatform.googleapis.com/<v1beta1|v1>/projects/<project>/locations/<location>/endpoints/openapi/chat/completions`.
+- **Fixed Vertex upstream host**: Automatically routes `global` to `https://aiplatform.googleapis.com/<v1beta1|v1>/projects/<project>/locations/global/endpoints/openapi/chat/completions` and regional locations (e.g. `us-central1`) to `https://<location>-aiplatform.googleapis.com/<v1beta1|v1>/projects/<project>/locations/<location>/endpoints/openapi/chat/completions`.
 - **Synthetic `/v1/models` endpoint**: Advertises `vertex-*` aliases first alongside canonical `google/gemini-*` IDs (Vertex's own `/endpoints/openapi/models` returns `404`).
-- **SSE streaming passthrough**: Streams `text/event-stream` responses directly without buffering and returns `X-Proxy-Resolved-Model` for visibility.
-- **Vertex tool-schema sanitizer**: Rewrites `const` to `enum`, flattens root-level `oneOf`/`anyOf` object unions (merging discriminated `enum` values), simplifies nullable unions, and strips `$schema`/`$id` before forwarding tool definitions to Vertex.
+- **SSE streaming passthrough & client abort propagation**: Streams `text/event-stream` responses directly without buffering, cancels upstream Vertex requests when clients disconnect, and returns `X-Proxy-Resolved-Model` and `X-Proxy-Schema-Fixes` headers.
+- **Vertex tool-schema sanitizer & payload normalizer**: Rewrites `const` to `enum`, inlines local `$defs`/`definitions` `$ref` pointers, flattens root-level `oneOf`/`anyOf` object unions (merging discriminated `enum` values), simplifies nullable unions, strips Vertex-rejected keywords (`$schema`, `$id`, `additionalProperties`, `strict`), maps `max_completion_tokens` -> `max_tokens`, normalizes `role: "developer"` -> `"system"`, and strips OpenAI-only fields (`store`, `service_tier`, `metadata`).
 
 ## Endpoints
 
@@ -67,6 +67,31 @@ npm run build
    - `vertex-carbon`
    - `vertex-flash`
 6. Toggle the `vertex-*` model **ON** and select it in Chat (do not select the built-in `gemini-4-neon` catalog entry while the OpenAI API key override is turned on, or the editor will reject the proxy key upstream with `Unauthorized User API key`).
+
+## Grok Build configuration (`~/.grok/config.toml`)
+
+Grok Build can talk directly to either the local macOS proxy (`http://127.0.0.1:4000/v1`) or your hosted HTTPS instance (`https://<your-proxy-host>/v1`):
+
+```toml
+[models]
+default = "vertex-neon"
+
+[model.vertex-neon]
+model = "vertex-neon"
+base_url = "http://127.0.0.1:4000/v1"
+name = "Gemini 4 Neon (Vertex)"
+env_key = "VERTEX_PROXY_API_KEY"
+api_backend = "chat_completions"
+
+[model.vertex-flash]
+model = "vertex-flash"
+base_url = "http://127.0.0.1:4000/v1"
+name = "Gemini 3.8 Flash (Vertex)"
+env_key = "VERTEX_PROXY_API_KEY"
+api_backend = "chat_completions"
+```
+
+Export `VERTEX_PROXY_API_KEY` (matching your `PROXY_API_KEY`) and verify with `grok inspect`.
 
 ## Self-hosting with Docker / AWS ECS Fargate / Cloud Run
 
