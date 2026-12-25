@@ -26,6 +26,10 @@ import {
   handleOptions,
 } from "../src/lib/proxy-handler";
 import { sanitizeChatCompletionBody, sanitizeToolParameters } from "../src/lib/schema-sanitizer";
+import {
+  clearThoughtSignatureCacheForTest,
+  THOUGHT_SIGNATURE_FALLBACK,
+} from "../src/lib/thought-signatures";
 
 const TEST_PROJECT_ID = "demo-vertex-project-12345";
 
@@ -453,6 +457,7 @@ describe("proxy HTTP handlers", () => {
   beforeEach(() => {
     invalidateCachedGcpToken();
     resetRateLimitsForTest();
+    clearThoughtSignatureCacheForTest();
   });
 
   it("advertises vertex-* aliases first and supports alias lookup in /v1/models", async () => {
@@ -683,5 +688,117 @@ describe("proxy HTTP handlers", () => {
     assert.equal(upstreamAborted, true);
     assert.equal(res.status, 499);
     assert.equal(res.headers.get("access-control-allow-origin"), "https://editor.example");
+  });
+
+  it("captures thought_signature from SSE tool_calls and re-injects it (plus fallback for uncached calls)", async () => {
+    const saJson = generateTestServiceAccountJson();
+    const env = {
+      PROXY_API_KEY: "proxy-key",
+      GCP_CREDENTIALS_JSON: saJson,
+    };
+
+    const sentPayloads: Array<Record<string, unknown>> = [];
+    const mockFetch: typeof fetch = async (input, init) => {
+      if (String(input) === "https://oauth2.googleapis.com/token") {
+        return new Response(
+          JSON.stringify({ access_token: "ya29.sig-test", expires_in: 3600 }),
+          { status: 200, headers: { "Content-Type": "application/json" } }
+        );
+      }
+
+      const body = JSON.parse(String(init?.body)) as Record<string, unknown>;
+      sentPayloads.push(body);
+
+      if (sentPayloads.length === 1) {
+        // Turn 1: Vertex returns SSE tool_call with real thought_signature split across chunks.
+        const stream = new ReadableStream({
+          start(controller) {
+            controller.enqueue(
+              new TextEncoder().encode(
+                'data: {"choices":[{"index":0,"delta":{"role":"assistant","tool_calls":[{"index":0,"id":"call_dyn_1","type":"function","function":{"name":"GetDynamicTools","arguments":"{}"},"extra_content":{"google":{"thought_signature":"REAL_SIG_BASE64_ABC"}}}]}}]}\n\n'
+              )
+            );
+            controller.enqueue(new TextEncoder().encode("data: [DONE]\n\n"));
+            controller.close();
+          },
+        });
+        return new Response(stream, {
+          status: 200,
+          headers: { "Content-Type": "text/event-stream" },
+        });
+      }
+
+      return new Response(
+        JSON.stringify({ choices: [{ message: { role: "assistant", content: "Done!" } }] }),
+        { status: 200, headers: { "Content-Type": "application/json" } }
+      );
+    };
+
+    // Turn 1: stream response and consume it so tap stream caches call_dyn_1 -> REAL_SIG_BASE64_ABC.
+    const req1 = new Request("https://proxy.example/v1/chat/completions", {
+      method: "POST",
+      headers: { Authorization: "Bearer proxy-key", "Content-Type": "application/json" },
+      body: JSON.stringify({
+        model: "vertex-neon",
+        stream: true,
+        messages: [{ role: "user", content: "list tools" }],
+      }),
+    });
+    const res1 = await handleChatCompletions(req1, { env, fetchImpl: mockFetch });
+    assert.equal(res1.status, 200);
+    await res1.text();
+
+    // Turn 2: Client (Cursor / Grok Build) replays assistant tool_calls WITHOUT extra_content,
+    // including one cached call_dyn_1 and one uncached call_legacy_2.
+    const req2 = new Request("https://proxy.example/v1/chat/completions", {
+      method: "POST",
+      headers: { Authorization: "Bearer proxy-key", "Content-Type": "application/json" },
+      body: JSON.stringify({
+        model: "vertex-neon",
+        messages: [
+          { role: "user", content: "list tools" },
+          {
+            role: "assistant",
+            content: null,
+            tool_calls: [
+              {
+                id: "call_dyn_1",
+                type: "function",
+                function: { name: "GetDynamicTools", arguments: "{}" },
+              },
+            ],
+          },
+          { role: "tool", tool_call_id: "call_dyn_1", content: "[]" },
+          {
+            role: "assistant",
+            content: null,
+            tool_calls: [
+              {
+                id: "call_legacy_2",
+                type: "function",
+                function: { name: "ReadFile", arguments: "{}" },
+              },
+            ],
+          },
+          { role: "tool", tool_call_id: "call_legacy_2", content: "ok" },
+        ],
+      }),
+    });
+    const res2 = await handleChatCompletions(req2, { env, fetchImpl: mockFetch });
+    assert.equal(res2.status, 200);
+    assert.equal(res2.headers.get("x-proxy-thought-sig-fixes"), "2");
+
+    const turn2Msgs = sentPayloads[1].messages as Array<{
+      role: string;
+      tool_calls?: Array<{ extra_content?: { google?: { thought_signature?: string } } }>;
+    }>;
+    assert.equal(
+      turn2Msgs[1].tool_calls?.[0].extra_content?.google?.thought_signature,
+      "REAL_SIG_BASE64_ABC"
+    );
+    assert.equal(
+      turn2Msgs[3].tool_calls?.[0].extra_content?.google?.thought_signature,
+      THOUGHT_SIGNATURE_FALLBACK
+    );
   });
 });

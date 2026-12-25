@@ -386,6 +386,93 @@ class LocalProxyUnitTests(unittest.TestCase):
         )
         self.assertEqual(status, 503)
 
+    def test_thought_signature_capture_and_fallback_injection(self) -> None:
+        cfg = proxy.build_config(
+            {
+                "GOOGLE_CLOUD_PROJECT": "demo-vertex-project-12345",
+                "PROXY_API_KEY": "sig-key",
+            }
+        )
+        sent: list[dict[str, object]] = []
+
+        def fake_upstream(_method, _path, body: bytes, _headers):
+            parsed = json.loads(body.decode("utf-8"))
+            sent.append(parsed)
+            if len(sent) == 1:
+                sse = (
+                    b'data: {"choices":[{"index":0,"delta":{"role":"assistant","tool_calls":'
+                    b'[{"index":0,"id":"call_py_1","type":"function","function":{"name":"GetDynamicTools","arguments":"{}"},'
+                    b'"extra_content":{"google":{"thought_signature":"PY_REAL_SIG"}}}]}}]}\n\n'
+                    b"data: [DONE]\n\n"
+                )
+                return FakeHTTPResponse(200, sse, {"Content-Type": "text/event-stream"})
+            return FakeHTTPResponse(
+                200,
+                b'{"choices":[{"message":{"role":"assistant","content":"ok"}}]}',
+                {"Content-Type": "application/json"},
+            )
+
+        handler_cls = proxy.make_handler_class(
+            cfg, FakeTokenCache(["ya29.tok"]), FakeConnectionPool(fake_upstream)
+        )
+
+        # Turn 1: capture SSE signature
+        status, _, _ = dispatch_raw_http(
+            handler_cls,
+            "POST",
+            "/v1/chat/completions",
+            headers={"Authorization": "Bearer sig-key", "Content-Type": "application/json"},
+            body=json.dumps(
+                {
+                    "model": "vertex-neon",
+                    "stream": True,
+                    "messages": [{"role": "user", "content": "hi"}],
+                }
+            ).encode("utf-8"),
+        )
+        self.assertEqual(status, 200)
+
+        # Turn 2: replay without extra_content -> cached call gets PY_REAL_SIG, uncached gets fallback
+        status, hdrs, _ = dispatch_raw_http(
+            handler_cls,
+            "POST",
+            "/v1/chat/completions",
+            headers={"Authorization": "Bearer sig-key", "Content-Type": "application/json"},
+            body=json.dumps(
+                {
+                    "model": "vertex-neon",
+                    "messages": [
+                        {"role": "user", "content": "hi"},
+                        {
+                            "role": "assistant",
+                            "tool_calls": [
+                                {"id": "call_py_1", "type": "function", "function": {"name": "GetDynamicTools", "arguments": "{}"}}
+                            ],
+                        },
+                        {"role": "tool", "tool_call_id": "call_py_1", "content": "[]"},
+                        {
+                            "role": "assistant",
+                            "tool_calls": [
+                                {"id": "call_py_uncached", "type": "function", "function": {"name": "Other", "arguments": "{}"}}
+                            ],
+                        },
+                        {"role": "tool", "tool_call_id": "call_py_uncached", "content": "ok"},
+                    ],
+                }
+            ).encode("utf-8"),
+        )
+        self.assertEqual(status, 200)
+        self.assertEqual(hdrs.get("x-proxy-thought-sig-fixes"), "2")
+        msgs = sent[1]["messages"]
+        self.assertEqual(
+            msgs[1]["tool_calls"][0]["extra_content"]["google"]["thought_signature"],
+            "PY_REAL_SIG",
+        )
+        self.assertEqual(
+            msgs[3]["tool_calls"][0]["extra_content"]["google"]["thought_signature"],
+            proxy.THOUGHT_SIGNATURE_FALLBACK,
+        )
+
 
 if __name__ == "__main__":
     unittest.main()

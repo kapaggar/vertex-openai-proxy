@@ -28,6 +28,7 @@ import time
 import urllib.error
 import urllib.parse
 import urllib.request
+from collections import OrderedDict
 from dataclasses import dataclass, field
 from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 from typing import Any
@@ -645,6 +646,199 @@ def sanitize_chat_completion_body(body: dict[str, Any]) -> tuple[dict[str, Any],
 
 
 # ---------------------------------------------------------------------------
+# Gemini thought_signature capture & multi-turn tool-call restoration
+# ---------------------------------------------------------------------------
+
+THOUGHT_SIGNATURE_FALLBACK = "skip_thought_signature_validator"
+
+
+class ThoughtSignatureCache:
+    def __init__(self, max_entries: int = 4096, ttl_seconds: float = 7200.0) -> None:
+        self._lock = threading.Lock()
+        self._max_entries = max_entries
+        self._ttl_seconds = ttl_seconds
+        self._cache: OrderedDict[str, tuple[str, float]] = OrderedDict()
+
+    def record(self, tool_call_id: str, signature: str) -> None:
+        if not tool_call_id or not signature:
+            return
+        expires_at = time.monotonic() + self._ttl_seconds
+        with self._lock:
+            self._cache.pop(tool_call_id, None)
+            self._cache[tool_call_id] = (signature, expires_at)
+            while len(self._cache) > self._max_entries:
+                self._cache.popitem(last=False)
+
+    def get(self, tool_call_id: str) -> str | None:
+        now = time.monotonic()
+        with self._lock:
+            entry = self._cache.get(tool_call_id)
+            if entry is None:
+                return None
+            sig, expires_at = entry
+            if expires_at <= now:
+                self._cache.pop(tool_call_id, None)
+                return None
+            return sig
+
+
+def _get_thought_signature(obj: Any) -> str | None:
+    if not isinstance(obj, dict):
+        return None
+    extra = obj.get("extra_content")
+    if not isinstance(extra, dict):
+        return None
+    google = extra.get("google")
+    if not isinstance(google, dict):
+        return None
+    sig = google.get("thought_signature")
+    return sig if isinstance(sig, str) and sig else None
+
+
+def _with_thought_signature(tool_call: dict[str, Any], signature: str) -> dict[str, Any]:
+    extra = tool_call.get("extra_content")
+    next_extra = dict(extra) if isinstance(extra, dict) else {}
+    google = next_extra.get("google")
+    next_google = dict(google) if isinstance(google, dict) else {}
+    next_google["thought_signature"] = signature
+    next_extra["google"] = next_google
+    return {**tool_call, "extra_content": next_extra}
+
+
+def inject_thought_signatures(
+    payload: dict[str, Any], sig_cache: ThoughtSignatureCache
+) -> tuple[dict[str, Any], int]:
+    messages = payload.get("messages")
+    if not isinstance(messages, list) or not messages:
+        return payload, 0
+
+    fixes = 0
+    modified = False
+    new_messages: list[Any] = []
+    for msg in messages:
+        if (
+            not isinstance(msg, dict)
+            or msg.get("role") != "assistant"
+            or not isinstance(msg.get("tool_calls"), list)
+            or not msg["tool_calls"]
+        ):
+            new_messages.append(msg)
+            continue
+
+        msg_modified = False
+        new_tcs: list[Any] = []
+        for tc in msg["tool_calls"]:
+            if not isinstance(tc, dict):
+                new_tcs.append(tc)
+                continue
+            if _get_thought_signature(tc):
+                new_tcs.append(tc)
+                continue
+            tc_id = tc.get("id")
+            if isinstance(tc_id, str) and tc_id:
+                cached = sig_cache.get(tc_id)
+                if cached:
+                    new_tcs.append(_with_thought_signature(tc, cached))
+                    fixes += 1
+                    msg_modified = True
+                    continue
+            new_tcs.append(tc)
+
+        if isinstance(new_tcs[0], dict) and not _get_thought_signature(new_tcs[0]):
+            new_tcs[0] = _with_thought_signature(new_tcs[0], THOUGHT_SIGNATURE_FALLBACK)
+            fixes += 1
+            msg_modified = True
+
+        if msg_modified:
+            modified = True
+            new_messages.append({**msg, "tool_calls": new_tcs})
+        else:
+            new_messages.append(msg)
+
+    if not modified:
+        return payload, 0
+    return {**payload, "messages": new_messages}, fixes
+
+
+def extract_signatures_from_json_bytes(data: bytes, sig_cache: ThoughtSignatureCache) -> None:
+    try:
+        parsed = json.loads(data.decode("utf-8"))
+    except Exception:
+        return
+    if not isinstance(parsed, dict) or not isinstance(parsed.get("choices"), list):
+        return
+    for choice in parsed["choices"]:
+        if not isinstance(choice, dict) or not isinstance(choice.get("message"), dict):
+            continue
+        msg = choice["message"]
+        msg_sig = _get_thought_signature(msg)
+        tcs = msg.get("tool_calls")
+        if not isinstance(tcs, list):
+            continue
+        for idx, tc in enumerate(tcs):
+            if not isinstance(tc, dict):
+                continue
+            tc_id = tc.get("id")
+            if not isinstance(tc_id, str) or not tc_id:
+                continue
+            sig = _get_thought_signature(tc) or (msg_sig if idx == 0 else None)
+            if sig:
+                sig_cache.record(tc_id, sig)
+
+
+def record_signatures_from_sse_line(
+    raw_line: bytes,
+    id_by_key: dict[tuple[int, int], str],
+    sig_by_key: dict[tuple[int, int], str],
+    sig_cache: ThoughtSignatureCache,
+) -> None:
+    try:
+        line = raw_line.decode("utf-8", errors="ignore").strip()
+    except Exception:
+        return
+    if not line.startswith("data:"):
+        return
+    data_str = line[5:].strip()
+    if not data_str or data_str == "[DONE]":
+        return
+    try:
+        parsed = json.loads(data_str)
+    except Exception:
+        return
+    if not isinstance(parsed, dict) or not isinstance(parsed.get("choices"), list):
+        return
+    for choice in parsed["choices"]:
+        if not isinstance(choice, dict):
+            continue
+        cidx = choice.get("index") if isinstance(choice.get("index"), int) else 0
+        delta = choice.get("delta")
+        if not isinstance(delta, dict):
+            continue
+        delta_sig = _get_thought_signature(delta)
+        if delta_sig:
+            key0 = (cidx, 0)
+            sig_by_key[key0] = delta_sig
+            if key0 in id_by_key:
+                sig_cache.record(id_by_key[key0], delta_sig)
+        tcs = delta.get("tool_calls")
+        if not isinstance(tcs, list):
+            continue
+        for tc in tcs:
+            if not isinstance(tc, dict):
+                continue
+            tidx = tc.get("index") if isinstance(tc.get("index"), int) else 0
+            key = (cidx, tidx)
+            tc_id = tc.get("id")
+            if isinstance(tc_id, str) and tc_id:
+                id_by_key[key] = tc_id
+            sig = _get_thought_signature(tc)
+            if sig:
+                sig_by_key[key] = sig
+            if key in id_by_key and key in sig_by_key:
+                sig_cache.record(id_by_key[key], sig_by_key[key])
+
+
+# ---------------------------------------------------------------------------
 # Fast GCP Token Cache (direct OAuth2 refresh for ADC + gcloud fallback)
 # ---------------------------------------------------------------------------
 
@@ -813,7 +1007,9 @@ def make_handler_class(
     config: ProxyConfig,
     token_cache: TokenCache,
     conn_pool: HttpsConnectionPool,
+    sig_cache: ThoughtSignatureCache | None = None,
 ) -> type[BaseHTTPRequestHandler]:
+    thought_sig_cache = sig_cache if sig_cache is not None else ThoughtSignatureCache()
     expected_key_digest = (
         hashlib.sha256(config.proxy_api_key.encode("utf-8")).digest()
         if config.proxy_api_key
@@ -1134,6 +1330,7 @@ def make_handler_class(
             schema_fixes = 0
             if config.sanitize_tool_schemas:
                 payload, schema_fixes = sanitize_chat_completion_body(payload)
+            payload, thought_sig_fixes = inject_thought_signatures(payload, thought_sig_cache)
 
             out_body = json.dumps(payload, separators=(",", ":")).encode("utf-8")
             failed_token: str | None = None
@@ -1167,8 +1364,11 @@ def make_handler_class(
                         self.send_header("X-Accel-Buffering", "no")
                         self.send_header("X-Proxy-Resolved-Model", resolved_model)
                         self.send_header("X-Proxy-Schema-Fixes", str(schema_fixes))
+                        self.send_header("X-Proxy-Thought-Sig-Fixes", str(thought_sig_fixes))
                         self.send_header("Connection", "close")
                         self.end_headers()
+                        sse_ids: dict[tuple[int, int], str] = {}
+                        sse_sigs: dict[tuple[int, int], str] = {}
                         try:
                             while True:
                                 line = resp.readline()
@@ -1176,6 +1376,9 @@ def make_handler_class(
                                     break
                                 self.wfile.write(line)
                                 self.wfile.flush()
+                                record_signatures_from_sse_line(
+                                    line, sse_ids, sse_sigs, thought_sig_cache
+                                )
                             conn_pool.release(conn)
                         except (BrokenPipeError, ConnectionResetError):
                             conn.close()
@@ -1184,12 +1387,15 @@ def make_handler_class(
 
                     data = resp.read()
                     conn_pool.release(conn)
+                    if resp.status < 400 and "json" in content_type:
+                        extract_signatures_from_json_bytes(data, thought_sig_cache)
                     self.send_response(resp.status)
                     self._send_cors_headers()
                     self.send_header("Content-Type", content_type)
                     self.send_header("Cache-Control", "no-store")
                     self.send_header("X-Proxy-Resolved-Model", resolved_model)
                     self.send_header("X-Proxy-Schema-Fixes", str(schema_fixes))
+                    self.send_header("X-Proxy-Thought-Sig-Fixes", str(thought_sig_fixes))
                     self.send_header("Content-Length", str(len(data)))
                     self.end_headers()
                     try:

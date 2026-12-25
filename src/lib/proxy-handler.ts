@@ -11,6 +11,11 @@ import {
 } from "./config";
 import { GcpAuthError, getGcpAccessToken, invalidateCachedGcpToken } from "./gcp-token";
 import { sanitizeChatCompletionBody, totalSchemaFixes } from "./schema-sanitizer";
+import {
+  createSseSignatureTapStream,
+  extractSignaturesFromCompletionJson,
+  injectThoughtSignatures,
+} from "./thought-signatures";
 
 interface OpenAiErrorPayload {
   error: {
@@ -422,6 +427,10 @@ export async function handleChatCompletions(
     schemaFixCount = totalSchemaFixes(result.stats);
   }
 
+  const sigResult = injectThoughtSignatures(outgoingBody);
+  outgoingBody = sigResult.body;
+  const thoughtSigInjections = sigResult.restoredFromCache + sigResult.fallbackInjected;
+
   const vertexUrl = getVertexChatCompletionsUrl(config);
   const payloadJson = JSON.stringify(outgoingBody);
 
@@ -510,7 +519,8 @@ export async function handleChatCompletions(
   const rateHeaders = { "X-RateLimit-Remaining": String(rate.remaining) };
 
   if (upstreamRes.ok && isEventStream && upstreamRes.body) {
-    return new Response(upstreamRes.body, {
+    const tappedStream = createSseSignatureTapStream(upstreamRes.body);
+    return new Response(tappedStream, {
       status: upstreamRes.status,
       headers: {
         "Content-Type": "text/event-stream; charset=utf-8",
@@ -519,6 +529,7 @@ export async function handleChatCompletions(
         "X-Accel-Buffering": "no",
         "X-Proxy-Resolved-Model": resolvedModelId,
         "X-Proxy-Schema-Fixes": String(schemaFixCount),
+        "X-Proxy-Thought-Sig-Fixes": String(thoughtSigInjections),
         ...rateHeaders,
         ...corsHeaders,
       },
@@ -526,6 +537,9 @@ export async function handleChatCompletions(
   }
 
   const responseText = await upstreamRes.text();
+  if (upstreamRes.ok && upstreamContentType.includes("json")) {
+    extractSignaturesFromCompletionJson(responseText);
+  }
   return new Response(responseText, {
     status: upstreamRes.status,
     headers: {
@@ -535,6 +549,7 @@ export async function handleChatCompletions(
       "Cache-Control": "no-store",
       "X-Proxy-Resolved-Model": resolvedModelId,
       "X-Proxy-Schema-Fixes": String(schemaFixCount),
+      "X-Proxy-Thought-Sig-Fixes": String(thoughtSigInjections),
       ...rateHeaders,
       ...corsHeaders,
     },
