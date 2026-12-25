@@ -21,10 +21,23 @@ chmod +x install.sh uninstall.sh
 If `gcloud config get-value project` is already set, `--project` can be omitted. Optional flags: `--region global` (default), `--port 4000` (default).
 
 `install.sh` will:
-1. Install `vertex-openai-proxy.py` and `run-vertex-openai-proxy.sh` into `~/.local/bin/`
+1. Install `vertex-openai-proxy`, `vertex-openai-proxy.py`, and `run-vertex-openai-proxy.sh` into `~/.local/bin/`
 2. Generate a random Bearer API key in `~/.config/vertex-openai-proxy/env` (`chmod 600`)
 3. Install and start a macOS LaunchAgent (`local.vertex-openai-proxy`) bound to `127.0.0.1:4000`
 4. Verify `/health` and `/v1/models`
+
+## CLI Launcher (`~/.local/bin/vertex-openai-proxy`)
+
+```bash
+vertex-openai-proxy status    # LaunchAgent state, port listener, and /health
+vertex-openai-proxy restart   # Reload the background LaunchAgent
+vertex-openai-proxy stop      # Stop the background LaunchAgent
+vertex-openai-proxy start     # Start the background LaunchAgent
+vertex-openai-proxy run       # Run in the foreground
+vertex-openai-proxy logs -f   # Tail ~/.config/vertex-openai-proxy/proxy.log
+vertex-openai-proxy test      # Run health, /v1/models, and Vertex chat smoke tests
+vertex-openai-proxy copy-key  # Copy PROXY_API_KEY to macOS clipboard
+```
 
 ## Configure Cursor
 
@@ -64,6 +77,7 @@ Export `VERTEX_PROXY_API_KEY` from `~/.config/vertex-openai-proxy/env` and run `
 
 ## Helper Scripts & Files
 
+- `vertex-openai-proxy` — CLI launcher installed to `~/.local/bin/` (`start`, `stop`, `restart`, `status`, `run`, `logs`, `test`, `copy-key`)
 - `test-proxy.sh` — runs end-to-end checks (`/health`, `401`/`200` on `/v1/models`, non-streaming `vertex-neon`, streaming SSE `vertex-flash`)
 - `status.sh` — shows LaunchAgent state, listening socket, `/health`, and recent logs
 - `copy-key.sh` — copies `PROXY_API_KEY` to clipboard via `pbcopy` without printing it

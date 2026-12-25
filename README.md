@@ -24,8 +24,9 @@ A durable HTTPS OpenAI-compatible proxy that bridges Chat Completions clients to
   - Tokens are cached in memory, refreshed 5 minutes before expiry with in-flight deduplication, and retried once on an upstream `401`.
 - **Fixed Vertex upstream host**: Automatically routes `global` to `https://aiplatform.googleapis.com/<v1beta1|v1>/projects/<project>/locations/global/endpoints/openapi/chat/completions` and regional locations (e.g. `us-central1`) to `https://<location>-aiplatform.googleapis.com/<v1beta1|v1>/projects/<project>/locations/<location>/endpoints/openapi/chat/completions`.
 - **Synthetic `/v1/models` endpoint**: Advertises `vertex-*` aliases first alongside canonical `google/gemini-*` IDs (Vertex's own `/endpoints/openapi/models` returns `404`).
-- **SSE streaming passthrough & client abort propagation**: Streams `text/event-stream` responses directly without buffering, cancels upstream Vertex requests when clients disconnect, and returns `X-Proxy-Resolved-Model` and `X-Proxy-Schema-Fixes` headers.
+- **SSE streaming passthrough & client abort propagation**: Streams `text/event-stream` responses directly without buffering, cancels upstream Vertex requests when clients disconnect, and returns `X-Proxy-Resolved-Model`, `X-Proxy-Schema-Fixes`, and `X-Proxy-Thought-Sig-Fixes` headers.
 - **Vertex tool-schema sanitizer & payload normalizer**: Rewrites `const` to `enum`, inlines local `$defs`/`definitions` `$ref` pointers, flattens root-level `oneOf`/`anyOf` object unions (merging discriminated `enum` values), simplifies nullable unions, strips Vertex-rejected keywords (`$schema`, `$id`, `additionalProperties`, `strict`), maps `max_completion_tokens` -> `max_tokens`, normalizes `role: "developer"` -> `"system"`, and strips OpenAI-only fields (`store`, `service_tier`, `metadata`).
+- **Gemini `thought_signature` round-trip & fallback**: Passively taps SSE and JSON responses to cache `tool_call.id` → `extra_content.google.thought_signature` and re-injects it when OpenAI-compatible clients strip `extra_content` on subsequent turns. Falls back to Google's documented `"skip_thought_signature_validator"` sentinel for uncached tool calls (cold starts, scale-out, or cross-model history) to avoid `400 INVALID_ARGUMENT` errors in multi-turn agent loops.
 
 ## Endpoints
 
@@ -34,7 +35,7 @@ A durable HTTPS OpenAI-compatible proxy that bridges Chat Completions clients to
 | `GET` | `/` | None | Status dashboard, setup checklist, authenticated smoke test UI, schema sanitizer preview |
 | `GET` | `/api/health`, `/health` | None | Minimal readiness status (`ready` or `unconfigured`) with no GCP project or secret metadata |
 | `GET` | `/v1/models`, `/models`, `/api/v1/models` | `PROXY_API_KEY` | OpenAI-compatible model and alias list |
-| `GET` | `/v1/models/<id>`, `/models/<id>` | `PROXY_API_KEY` | Single alias or canonical model lookup |
+| `GET` | `/v1/models/<id>`, `/models/<id>`, `/api/v1/models/<id>` | `PROXY_API_KEY` | Single alias or canonical model lookup |
 | `POST` | `/v1/chat/completions`, `/chat/completions`, `/api/v1/chat/completions` | `PROXY_API_KEY` | Streaming and non-streaming Vertex forwarding |
 
 ## Run locally
@@ -104,7 +105,10 @@ docker run --rm -p 8443:3000 \
   vertex-gemini-proxy
 ```
 
-On Google Cloud Run, attach a service account with `roles/aiplatform.user` and set `GCP_USE_METADATA_SERVER=true` and `VERTEX_PROJECT_ID=<your-gcp-project-id>` so no JSON key file is needed.
+On Google Cloud Run, attach a service account with `roles/aiplatform.user` and set `GCP_USE_METADATA_SERVER=true` and `VERTEX_PROJECT_ID=<your-gcp-project-id>` so no JSON key file is needed (store `PROXY_API_KEY` in Secret Manager and mount via `--set-secrets PROXY_API_KEY=<secret>:latest`).
+
+- **Cold starts:** With `--min-instances 0` (scale to zero), the first request after ~15 minutes idle sees a ~1–2 s cold start. Pass `--min-instances 1` on `gcloud run services update` to keep one warm instance if desired.
+- **Client split:** Desktop apps that route custom API-key calls through their cloud backend (Cursor, Grok Build Desktop) reject `127.0.0.1` and should use the Cloud Run HTTPS URL. Local CLIs (like Grok Build CLI via `~/.grok/config.toml`) can point directly at `http://127.0.0.1:4000/v1` via `local-mac/`.
 
 ## Local macOS Python Proxy (`local-mac/`)
 
