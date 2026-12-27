@@ -277,7 +277,7 @@ function buildProxyConfig(env: EnvMap): ProxyConfig {
     modelAliases,
     sanitizeToolSchemas: parseBool(env.SANITIZE_TOOL_SCHEMAS, true),
     maxBodyBytes: parsePositiveInt(env.MAX_BODY_BYTES, 10 * 1024 * 1024, 1024, 50 * 1024 * 1024),
-    upstreamTimeoutMs: parsePositiveInt(env.UPSTREAM_TIMEOUT_MS, 120_000, 5_000, 300_000),
+    upstreamTimeoutMs: parsePositiveInt(env.UPSTREAM_TIMEOUT_MS, 270_000, 5_000, 300_000),
     rateLimitPerMinute: parsePositiveInt(env.RATE_LIMIT_PER_MINUTE, 120, 1, 10_000),
     corsAllowOrigin,
   };

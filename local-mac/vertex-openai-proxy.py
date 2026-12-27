@@ -96,7 +96,7 @@ STRIPPED_PAYLOAD_KEYS = frozenset(
 REFRESH_BUFFER_SECONDS = 5 * 60
 DEFAULT_TOKEN_URI = "https://oauth2.googleapis.com/token"
 DEFAULT_MAX_BODY_BYTES = 10 * 1024 * 1024
-DEFAULT_UPSTREAM_TIMEOUT_SECONDS = 120
+DEFAULT_UPSTREAM_TIMEOUT_SECONDS = 270
 
 
 def parse_bool(raw: str | None, fallback: bool) -> bool:

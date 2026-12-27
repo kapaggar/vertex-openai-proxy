@@ -52,6 +52,7 @@ describe("config, aliases, and health", () => {
   it("does not hardcode a GCP project ID when unset and rejects invalid project overrides", () => {
     const emptyCfg = getProxyConfig({});
     assert.equal(emptyCfg.vertexProjectId, null);
+    assert.equal(emptyCfg.upstreamTimeoutMs, 270_000);
 
     const invalidCfg = getProxyConfig({
       VERTEX_PROJECT_ID: "https://evil.example.com",

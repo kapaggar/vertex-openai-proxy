@@ -285,10 +285,31 @@ async function readJsonBodyWithLimit(
 }
 
 class UpstreamTimeoutError extends Error {
-  constructor() {
-    super("Vertex AI upstream timed out before sending response headers.");
+  readonly timeoutMs: number;
+
+  constructor(timeoutMs: number) {
+    super(`Vertex AI upstream timed out after ${Math.round(timeoutMs / 1000)}s before sending response headers.`);
     this.name = "UpstreamTimeoutError";
+    this.timeoutMs = timeoutMs;
   }
+}
+
+function logProxyEvent(level: "info" | "warn" | "error", event: Record<string, unknown>): void {
+  // Structured metadata only — never log prompt content, tool arguments, or secrets.
+  const line = JSON.stringify({ severity: level.toUpperCase(), ...event });
+  if (level === "error") {
+    console.error(line);
+  } else if (level === "warn") {
+    console.warn(line);
+  } else {
+    console.log(line);
+  }
+}
+
+function formatBytesMiB(bytes: number): string {
+  return bytes >= 1024 * 1024
+    ? `${(bytes / (1024 * 1024)).toFixed(2)} MiB`
+    : `${Math.round(bytes / 1024)} KiB`;
 }
 
 async function forwardToVertex(
@@ -334,7 +355,7 @@ async function forwardToVertex(
     });
   } catch (err) {
     if (timedOut) {
-      throw new UpstreamTimeoutError();
+      throw new UpstreamTimeoutError(timeoutMs);
     }
     throw err;
   } finally {
@@ -433,6 +454,24 @@ export async function handleChatCompletions(
 
   const vertexUrl = getVertexChatCompletionsUrl(config);
   const payloadJson = JSON.stringify(outgoingBody);
+  const reqBytes = Buffer.byteLength(payloadJson, "utf8");
+  const isStreamRequested = outgoingBody.stream === true;
+  const messageCount = Array.isArray(outgoingBody.messages) ? outgoingBody.messages.length : 0;
+  const toolCount = Array.isArray(outgoingBody.tools) ? outgoingBody.tools.length : 0;
+  const baseLog = {
+    component: "vertex-proxy",
+    model: resolvedModelId,
+    requestedModel: rawModel.trim(),
+    location: config.vertexLocation,
+    stream: isStreamRequested,
+    reqBytes,
+    messages: messageCount,
+    tools: toolCount,
+    schemaFixes: schemaFixCount,
+    sigRestored: sigResult.restoredFromCache,
+    sigFallback: sigResult.fallbackInjected,
+  };
+  const startedAt = Date.now();
 
   let tokenInfo;
   try {
@@ -443,8 +482,10 @@ export async function handleChatCompletions(
     });
   } catch (err) {
     if (err instanceof GcpAuthError) {
+      logProxyEvent("error", { ...baseLog, event: "gcp_auth_error", status: err.status, code: err.code, elapsedMs: Date.now() - startedAt });
       return openAiError(err.message, err.status, err.code, "server_error", corsHeaders);
     }
+    logProxyEvent("error", { ...baseLog, event: "gcp_auth_error", status: 502, code: "gcp_auth_error", elapsedMs: Date.now() - startedAt });
     return openAiError(
       "Failed to obtain a GCP access token for Vertex AI.",
       502,
@@ -455,6 +496,7 @@ export async function handleChatCompletions(
   }
 
   let upstreamRes: Response;
+  let retried401 = false;
   try {
     upstreamRes = await forwardToVertex(
       vertexUrl,
@@ -467,6 +509,7 @@ export async function handleChatCompletions(
     );
 
     if (upstreamRes.status === 401) {
+      retried401 = true;
       // Drain/cancel the failed response body before retrying so the underlying socket is released.
       await upstreamRes.body?.cancel().catch(() => {});
       const freshToken = await getGcpAccessToken({
@@ -490,13 +533,27 @@ export async function handleChatCompletions(
       );
     }
   } catch (err) {
+    const elapsedMs = Date.now() - startedAt;
     if (err instanceof GcpAuthError) {
+      logProxyEvent("error", { ...baseLog, event: "gcp_auth_retry_error", status: err.status, code: err.code, elapsedMs, retried401 });
       return openAiError(err.message, err.status, err.code, "server_error", corsHeaders);
     }
     if (err instanceof UpstreamTimeoutError) {
-      return openAiError(err.message, 504, "upstream_timeout", "server_error", corsHeaders);
+      const sizeHint =
+        reqBytes >= 800_000
+          ? " Large un-compacted conversations can stall on Vertex AI global; try compacting or starting a new chat."
+          : "";
+      logProxyEvent("error", { ...baseLog, event: "upstream_timeout", status: 504, timeoutMs: err.timeoutMs, elapsedMs, retried401 });
+      return openAiError(
+        `${err.message} (model: ${resolvedModelId}, request: ${formatBytesMiB(reqBytes)}, stream: ${isStreamRequested}).${sizeHint}`,
+        504,
+        "upstream_timeout",
+        "server_error",
+        corsHeaders
+      );
     }
     if (request.signal.aborted) {
+      logProxyEvent("info", { ...baseLog, event: "client_aborted", status: 499, elapsedMs, retried401 });
       return openAiError(
         "Client closed the request before Vertex AI responded.",
         499,
@@ -505,6 +562,14 @@ export async function handleChatCompletions(
         corsHeaders
       );
     }
+    logProxyEvent("error", {
+      ...baseLog,
+      event: "upstream_unreachable",
+      status: 502,
+      elapsedMs,
+      retried401,
+      errName: err instanceof Error ? err.name : "unknown",
+    });
     return openAiError(
       "Failed to reach the Vertex AI upstream endpoint.",
       502,
@@ -514,9 +579,19 @@ export async function handleChatCompletions(
     );
   }
 
+  const ttfbMs = Date.now() - startedAt;
   const upstreamContentType = upstreamRes.headers.get("content-type") || "application/json";
   const isEventStream = upstreamContentType.includes("text/event-stream");
   const rateHeaders = { "X-RateLimit-Remaining": String(rate.remaining) };
+
+  logProxyEvent(upstreamRes.ok ? "info" : "warn", {
+    ...baseLog,
+    event: upstreamRes.ok ? "upstream_headers" : "upstream_error",
+    status: upstreamRes.status,
+    ttfbMs,
+    sse: isEventStream,
+    retried401,
+  });
 
   if (upstreamRes.ok && isEventStream && upstreamRes.body) {
     const tappedStream = createSseSignatureTapStream(upstreamRes.body);
